@@ -19,6 +19,7 @@ import {
   generateDockerfile,
 } from '../data/dockerGenerator';
 import { AwsRegion, CanvasBlock, CanvasWire, CliCommandEntry, PlanTier } from '../types/canvas';
+import { ExportFlowVisual } from './VisualDiagrams';
 
 interface CliDrawerProps {
   isOpen: boolean;
@@ -219,6 +220,9 @@ export function CliDrawer({
       {tab === 'docker' ? (
         <>
           <div className="studio-scroll flex-1 space-y-4 overflow-y-auto p-5">
+            {/* Illustrated App Box Flow */}
+            <ExportFlowVisual tab="docker" showTechDetails={showTechDetails} />
+
             {/* Plain-English 2-Step Quick Guide */}
             <div className="space-y-2 rounded-xl border border-[#e6decb] bg-[#fbf7ee] p-4 dark:border-[#26211c] dark:bg-[#12100e]">
               <p className="text-xs font-semibold text-stone-950 dark:text-stone-100">
@@ -239,7 +243,7 @@ export function CliDrawer({
               </ol>
             </div>
 
-            {/* Individual File Quick Downloads */}
+            {/* Individual File Quick Downloads with Plain-English Roles */}
             <div className="space-y-2">
               <p className="text-[11px] font-semibold text-stone-600 dark:text-stone-400">
                 Or download individual files
@@ -248,38 +252,58 @@ export function CliDrawer({
                 <button
                   type="button"
                   onClick={() => triggerDownload('Dockerfile', dockerfileCode)}
-                  className="flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[#dfd5c1] bg-[#fffdf8] px-3 text-xs font-medium text-stone-800 hover:border-orange-500/60 hover:bg-[#f5efe3] dark:border-[#2a241e] dark:bg-[#141210] dark:text-stone-200"
+                  className="flex flex-col items-start gap-0.5 rounded-xl border border-[#dfd5c1] bg-[#fffdf8] px-3 py-2 text-left transition-colors hover:border-orange-500/60 hover:bg-[#f5efe3] dark:border-[#2a241e] dark:bg-[#141210] dark:hover:border-orange-500/60"
                 >
-                  <Download className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
-                  <span>Dockerfile</span>
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-stone-800 dark:text-stone-200">
+                    <Download className="h-3.5 w-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+                    <span>Dockerfile</span>
+                  </span>
+                  <span className="text-[10.5px] text-stone-500 dark:text-stone-400">
+                    App build recipe
+                  </span>
                 </button>
                 <button
                   type="button"
                   onClick={() =>
                     triggerDownload('docker-compose.yml', composeCode, 'text/yaml;charset=utf-8')
                   }
-                  className="flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[#dfd5c1] bg-[#fffdf8] px-3 text-xs font-medium text-stone-800 hover:border-orange-500/60 hover:bg-[#f5efe3] dark:border-[#2a241e] dark:bg-[#141210] dark:text-stone-200"
+                  className="flex flex-col items-start gap-0.5 rounded-xl border border-[#dfd5c1] bg-[#fffdf8] px-3 py-2 text-left transition-colors hover:border-orange-500/60 hover:bg-[#f5efe3] dark:border-[#2a241e] dark:bg-[#141210] dark:hover:border-orange-500/60"
                 >
-                  <Download className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
-                  <span>docker-compose.yml</span>
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-stone-800 dark:text-stone-200">
+                    <Download className="h-3.5 w-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+                    <span className="truncate">docker-compose.yml</span>
+                  </span>
+                  <span className="text-[10.5px] text-stone-500 dark:text-stone-400">
+                    Run app + DB locally
+                  </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => triggerDownload('.dockerignore', dockerIgnoreCode)}
-                  className="flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[#dfd5c1] bg-[#fffdf8] px-3 text-xs font-medium text-stone-800 hover:border-orange-500/60 hover:bg-[#f5efe3] dark:border-[#2a241e] dark:bg-[#141210] dark:text-stone-200"
+                  className="flex flex-col items-start gap-0.5 rounded-xl border border-[#dfd5c1] bg-[#fffdf8] px-3 py-2 text-left transition-colors hover:border-orange-500/60 hover:bg-[#f5efe3] dark:border-[#2a241e] dark:bg-[#141210] dark:hover:border-orange-500/60"
                 >
-                  <Download className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
-                  <span>.dockerignore</span>
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-stone-800 dark:text-stone-200">
+                    <Download className="h-3.5 w-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+                    <span>.dockerignore</span>
+                  </span>
+                  <span className="text-[10.5px] text-stone-500 dark:text-stone-400">
+                    Keeps secrets out
+                  </span>
                 </button>
                 <button
                   type="button"
                   onClick={() =>
                     triggerDownload('deploy-to-aws.sh', awsDockerDeployCode, 'text/x-shellscript')
                   }
-                  className="flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[#dfd5c1] bg-[#fffdf8] px-3 text-xs font-medium text-stone-800 hover:border-orange-500/60 hover:bg-[#f5efe3] dark:border-[#2a241e] dark:bg-[#141210] dark:text-stone-200"
+                  className="flex flex-col items-start gap-0.5 rounded-xl border border-[#dfd5c1] bg-[#fffdf8] px-3 py-2 text-left transition-colors hover:border-orange-500/60 hover:bg-[#f5efe3] dark:border-[#2a241e] dark:bg-[#141210] dark:hover:border-orange-500/60"
                 >
-                  <Download className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
-                  <span>deploy-to-aws.sh</span>
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-stone-800 dark:text-stone-200">
+                    <Download className="h-3.5 w-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+                    <span>deploy-to-aws.sh</span>
+                  </span>
+                  <span className="text-[10.5px] text-stone-500 dark:text-stone-400">
+                    1-command AWS launch
+                  </span>
                 </button>
               </div>
             </div>
@@ -363,6 +387,7 @@ export function CliDrawer({
       ) : tab === 'cli' ? (
         <>
           <div className="studio-scroll flex-1 space-y-3 overflow-y-auto p-5">
+            <ExportFlowVisual tab="cli" showTechDetails={showTechDetails} />
             <p className="text-xs text-stone-500 dark:text-stone-400">
               {showTechDetails
                 ? 'Every block and wire translates into standard AWS CLI commands — always free with zero lock-in.'
@@ -420,6 +445,7 @@ export function CliDrawer({
       ) : (
         <>
           <div className="studio-scroll flex-1 space-y-3 overflow-y-auto p-5">
+            <ExportFlowVisual tab="terraform" showTechDetails={showTechDetails} />
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs text-stone-500 tabular-nums dark:text-stone-400">
                 {showTechDetails

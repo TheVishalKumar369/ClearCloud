@@ -173,6 +173,7 @@ function loadStudioState(profile: AccountProfile = 'dev-sandbox'): CanvasStudioS
         autoSleepPolicy: 'off',
       };
     }
+    const cleaned = stripPhantomSyncedBlocks(parsed.blocks, parsed.wires);
     return {
       region: parsed.region ?? 'us-east-1',
       monthlyBudgetCap: parsed.monthlyBudgetCap ?? 30,
@@ -180,13 +181,32 @@ function loadStudioState(profile: AccountProfile = 'dev-sandbox'): CanvasStudioS
       planTier: 'free',
       accountProfile: parsed.accountProfile ?? profile,
       autoSleepPolicy: 'off',
-      blocks: parsed.blocks,
-      wires: parsed.wires,
+      blocks: cleaned.blocks,
+      wires: cleaned.wires,
       cliHistory: Array.isArray(parsed.cliHistory) ? parsed.cliHistory : [],
     };
   } catch {
     return getFullStackTemplate('us-east-1');
   }
+}
+
+/**
+ * Strips any legacy dummy buckets that were previously spawned by Sync S3 in Practice Mode
+ * (`subtitle === 'Synced from Server S3 Bridge'`), never touching user-created or real AWS buckets.
+ */
+function stripPhantomSyncedBlocks(
+  blocks: CanvasBlock[],
+  wires: CanvasWire[]
+): { blocks: CanvasBlock[]; wires: CanvasWire[]; removedCount: number } {
+  const removedIds = new Set(
+    blocks.filter((b) => b.subtitle === 'Synced from Server S3 Bridge').map((b) => b.id)
+  );
+  if (removedIds.size === 0) return { blocks, wires, removedCount: 0 };
+  return {
+    blocks: blocks.filter((b) => !removedIds.has(b.id)),
+    wires: wires.filter((w) => !removedIds.has(w.sourceId) && !removedIds.has(w.targetId)),
+    removedCount: removedIds.size,
+  };
 }
 
 export default function App() {
@@ -595,24 +615,27 @@ export default function App() {
         ]);
         setCloudConnections(connections);
         if (cloudSnap) {
-          skipNextCloudSaveRef.current = true;
-          lastSavedSignatureRef.current = JSON.stringify({
-            accountProfile: cloudSnap.accountProfile,
-            region: cloudSnap.region,
-            monthlyBudgetCap: cloudSnap.monthlyBudgetCap,
-            autoSleepPolicy: cloudSnap.autoSleepPolicy,
-            blocks: cloudSnap.blocks,
-            wires: cloudSnap.wires,
-          });
+          const cleaned = stripPhantomSyncedBlocks(cloudSnap.blocks, cloudSnap.wires);
+          if (cleaned.removedCount === 0) {
+            skipNextCloudSaveRef.current = true;
+            lastSavedSignatureRef.current = JSON.stringify({
+              accountProfile: cloudSnap.accountProfile,
+              region: cloudSnap.region,
+              monthlyBudgetCap: cloudSnap.monthlyBudgetCap,
+              autoSleepPolicy: cloudSnap.autoSleepPolicy,
+              blocks: cleaned.blocks,
+              wires: cleaned.wires,
+            });
+          }
           setStudio((prev) => ({
             ...prev,
             region: cloudSnap.region,
             monthlyBudgetCap: cloudSnap.monthlyBudgetCap,
             autoSleepPolicy: prev.planTier === 'free' ? 'off' : cloudSnap.autoSleepPolicy,
-            blocks: cloudSnap.blocks,
-            wires: cloudSnap.wires,
+            blocks: cleaned.blocks,
+            wires: cleaned.wires,
           }));
-          fitBlocksToViewport(cloudSnap.blocks);
+          fitBlocksToViewport(cleaned.blocks);
         }
         setCloudSyncState('synced');
       } catch {
@@ -1536,20 +1559,28 @@ export default function App() {
     if (st) setServerStatus(st);
     if (costs) setServerCosts(costs);
 
-    if (s3Res && s3Res.buckets.length > 0) {
+    // Never spawn local demo/practice buckets onto the canvas when AWS is not connected
+    if (st?.mode !== 'aws-live' || s3Res?.mode !== 'aws-live') {
+      setBudgetPopoverOpen(false);
+      setAwsConnectOpen(true);
+      setToast('Connect your AWS account first to sync real S3 buckets.');
+      return;
+    }
+
+    const liveAwsBuckets = s3Res.buckets.filter((bkt) => bkt.source === 'aws');
+    if (liveAwsBuckets.length > 0) {
       let added = 0;
       setStudio((prev) => {
         const existingNames = new Set(prev.blocks.map((b) => b.name));
         const newBlocks: CanvasBlock[] = [];
-        s3Res.buckets.slice(0, 4).forEach((bkt, idx) => {
+        liveAwsBuckets.slice(0, 4).forEach((bkt, idx) => {
           if (!existingNames.has(bkt.name)) {
             added += 1;
             newBlocks.push({
               id: `blk-sync-${Date.now()}-${idx}`,
               kind: 'storage',
               name: bkt.name,
-              subtitle:
-                bkt.source === 'aws' ? 'Synced from AWS S3' : 'Synced from Server S3 Bridge',
+              subtitle: 'Synced from AWS S3',
               awsBacking: 'Amazon S3',
               region: bkt.region,
               x: 820,
@@ -1566,7 +1597,7 @@ export default function App() {
                 {
                   id: `log-sync-${Date.now()}-${idx}`,
                   time: timeNow(),
-                  message: `Synced bucket from ${bkt.source === 'aws' ? 'live AWS account' : 'local server bridge'}.`,
+                  message: 'Synced bucket from live AWS account.',
                 },
               ],
             });
@@ -1578,11 +1609,11 @@ export default function App() {
       });
       setToast(
         added > 0
-          ? `Synced ${added} S3 bucket${added > 1 ? 's' : ''} onto canvas`
-          : `AWS bridge synced (${st?.mode === 'aws-live' ? 'Live AWS' : 'Local Bridge'})`
+          ? `Synced ${added} real AWS S3 bucket${added > 1 ? 's' : ''} onto canvas`
+          : 'Live AWS S3 buckets are already up to date on your canvas'
       );
     } else {
-      setToast('Synced live AWS status and costs');
+      setToast('Connected to AWS — no S3 buckets found in this account yet');
     }
   };
 
@@ -2328,6 +2359,16 @@ export default function App() {
           >
             {showTechDetails ? 'Docker & IaC' : 'Docker & Pack'}
           </button>
+
+          <a
+            href="/docs"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 transition-colors hover:text-stone-950 whitespace-nowrap shrink-0 dark:hover:text-orange-300"
+          >
+            <span>Docs</span>
+            <span className="text-[11px] opacity-65" aria-hidden="true">↗</span>
+          </a>
         </nav>
 
         {/* Zone 3: Single Primary Action */}
@@ -2421,6 +2462,18 @@ export default function App() {
                 Docker · .sh
               </span>
             </button>
+            <a
+              href="/docs"
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => setMobileMenuOpen(false)}
+              className="flex h-11 items-center justify-between rounded-lg px-3 text-left text-sm font-medium text-stone-800 hover:bg-[#f2ece0] dark:text-stone-100 dark:hover:bg-[#1a1613]"
+            >
+              <span>Documentation</span>
+              <span className="text-xs text-stone-500 dark:text-stone-400">
+                New Tab ↗
+              </span>
+            </a>
           </div>
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#e6decb] pt-3 dark:border-[#24201c]">
@@ -3025,23 +3078,28 @@ export default function App() {
                               </select>
                             </div>
 
-                            {/* Sync S3 + MTD */}
+                            {/* Sync S3 + Live AWS MTD */}
                             <div className="flex items-center justify-between gap-2 pt-1">
                               <span className="font-mono text-[11px] text-stone-500 tabular-nums">
-                                {serverCosts
-                                  ? `MTD $${serverCosts.mtdSpendUsd.toFixed(2)}`
+                                {serverCosts?.source === 'aws'
+                                  ? `AWS MTD $${serverCosts.mtdSpendUsd.toFixed(2)}`
                                   : serverStatus?.mode === 'aws-live'
                                     ? 'AWS Live'
-                                    : 'Local Bridge'}
+                                    : 'Practice ($0 AWS)'}
                               </span>
                               <button
                                 type="button"
                                 onClick={handleSyncAwsFromServer}
                                 disabled={syncingAws}
+                                title={
+                                  serverStatus?.mode === 'aws-live'
+                                    ? 'Import real S3 buckets from your connected AWS account'
+                                    : 'Connect your AWS account first to import real S3 buckets'
+                                }
                                 className="inline-flex h-7 items-center gap-1 rounded-lg border border-[#dfd5c0] bg-[#f5efe3] px-2.5 text-[11px] font-medium text-stone-800 hover:border-orange-500/50 disabled:opacity-50 dark:border-[#2e261f] dark:bg-[#171412] dark:text-stone-200"
                               >
                                 <CloudDownload className="h-3 w-3" />
-                                <span>{syncingAws ? 'Syncing...' : 'Sync S3'}</span>
+                                <span>{syncingAws ? 'Syncing...' : 'Sync AWS S3'}</span>
                               </button>
                             </div>
                           </div>

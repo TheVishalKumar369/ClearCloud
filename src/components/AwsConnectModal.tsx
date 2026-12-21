@@ -23,6 +23,7 @@ import {
 } from '../lib/awsApi';
 import type { AccountProfile, AwsRegion } from '../types/canvas';
 import { LEGAL_POLICY_VERSION, LegalTab } from './LegalModal';
+import { AwsTrustMiniDiagram } from './VisualDiagrams';
 
 interface AwsConnectModalProps {
   isOpen: boolean;
@@ -231,6 +232,9 @@ export function AwsConnectModal({
         </div>
 
         <div className="studio-scroll flex-1 space-y-5 overflow-y-auto p-5">
+          {/* Visual Temporary-Pass Trust Flow */}
+          <AwsTrustMiniDiagram compact />
+
           {/* Prefer Not to Connect AWS? Zero-Access Export Banner */}
           {onOpenExportDrawer && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#e4dac5] bg-[#f5efe3]/80 px-3.5 py-3 dark:border-[#2a231c] dark:bg-[#141210]">

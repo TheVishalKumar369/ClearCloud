@@ -136,6 +136,7 @@ const EXPECTED_CENTS: Record<'pro' | 'team', Record<BillingCycle, number>> = {
 export class DodoPaymentsService {
   private recentFulfillment: DodoBillingStatus['recentFulfillment'] = null;
   private readonly pendingSessions = new Map<string, PendingCheckoutRecord>();
+  private readonly processedWebhookIds = new Map<string, number>();
   private liveCatalogCache: { fetchedAt: number; items: DodoProductRecord[] } | null = null;
 
   private getEnvironment(): DodoEnvironment {
@@ -556,7 +557,12 @@ export class DodoPaymentsService {
   }
 
   async verifyCheckout(
-    input: { sessionId?: string; paymentId?: string; subscriptionId?: string },
+    input: {
+      sessionId?: string;
+      paymentId?: string;
+      subscriptionId?: string;
+      expectedEmail?: string;
+    },
     licenseManager: LicenseManager
   ): Promise<
     | { ok: true; tier: 'pro' | 'team'; email: string; activated: boolean }
@@ -571,6 +577,14 @@ export class DodoPaymentsService {
     const subscriptionId = input.subscriptionId?.trim() || '';
     const paymentId = input.paymentId?.trim() || '';
     const sessionId = input.sessionId?.trim() || '';
+    const expectedEmail = (input.expectedEmail || '').trim().toLowerCase();
+
+    const matchesExpectedEmail = (recordEmail?: string | null): boolean => {
+      if (!expectedEmail) return true;
+      const cleanRecord = (recordEmail || '').trim().toLowerCase();
+      if (!cleanRecord) return false;
+      return cleanRecord === expectedEmail;
+    };
 
     try {
       // Ensure live catalog cache is warm if needed for product-to-tier mapping
@@ -595,12 +609,18 @@ export class DodoPaymentsService {
               subRes.data.customer?.email ||
               subRes.data.customer_email ||
               pending?.customerEmail ||
-              'customer@clearcloud.dev';
+              '';
+            if (!matchesExpectedEmail(email)) {
+              return {
+                ok: false,
+                error: 'This subscription belongs to a different account email.',
+              };
+            }
             if (sessionId) this.pendingSessions.delete(sessionId);
             return this.activateVerifiedPlan(
               resolved.tier,
               resolved.billingCycle,
-              email,
+              email || expectedEmail || 'customer@clearcloud.dev',
               'subscription.verified',
               licenseManager
             );
@@ -638,12 +658,19 @@ export class DodoPaymentsService {
             }
 
             const pending = sessionId ? this.pendingSessions.get(sessionId) : undefined;
+            const verifiedEmail = email || pending?.customerEmail || '';
+            if (!matchesExpectedEmail(verifiedEmail)) {
+              return {
+                ok: false,
+                error: 'This payment belongs to a different account email.',
+              };
+            }
             const resolved = this.resolveTierAndCycle(productId, metadata, pending);
             if (sessionId) this.pendingSessions.delete(sessionId);
             return this.activateVerifiedPlan(
               resolved.tier,
               resolved.billingCycle,
-              email || pending?.customerEmail || 'customer@clearcloud.dev',
+              verifiedEmail || expectedEmail || 'customer@clearcloud.dev',
               'payment.verified',
               licenseManager
             );
@@ -722,12 +749,19 @@ export class DodoPaymentsService {
         }
 
         const pending = this.pendingSessions.get(sessionId);
+        const verifiedEmail = email || pending?.customerEmail || '';
+        if (!matchesExpectedEmail(verifiedEmail)) {
+          return {
+            ok: false,
+            error: 'This checkout session belongs to a different account email.',
+          };
+        }
         const resolved = this.resolveTierAndCycle(productId, metadata, pending);
         this.pendingSessions.delete(sessionId);
         return this.activateVerifiedPlan(
           resolved.tier,
           resolved.billingCycle,
-          email || pending?.customerEmail || 'customer@clearcloud.dev',
+          verifiedEmail || expectedEmail || 'customer@clearcloud.dev',
           'checkout.verified',
           licenseManager
         );
@@ -885,6 +919,23 @@ export class DodoPaymentsService {
         error: 'Invalid Dodo Payments webhook signature.',
       };
     }
+
+    // Deduplicate webhook IDs to prevent replay within the signature window
+    const now = Date.now();
+    const webhookId = headers['webhook-id'].trim();
+    for (const [id, seenAt] of this.processedWebhookIds.entries()) {
+      if (now - seenAt > 15 * 60 * 1000) {
+        this.processedWebhookIds.delete(id);
+      }
+    }
+    if (this.processedWebhookIds.has(webhookId)) {
+      return { ok: true, eventType: 'duplicate.ignored', activated: false };
+    }
+    if (this.processedWebhookIds.size >= 2000) {
+      const oldestKey = this.processedWebhookIds.keys().next().value;
+      if (oldestKey) this.processedWebhookIds.delete(oldestKey);
+    }
+    this.processedWebhookIds.set(webhookId, now);
 
     const eventType = typeof event.type === 'string' ? event.type : 'unknown';
     const isFulfillmentEvent =

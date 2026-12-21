@@ -37,7 +37,10 @@ async function fetchGooglePublicCerts(forceRefresh = false): Promise<Record<stri
     return certCache.certs;
   }
 
-  const response = await fetch(GOOGLE_CERTS_URL, { method: 'GET' });
+  const response = await fetch(GOOGLE_CERTS_URL, {
+    method: 'GET',
+    signal: AbortSignal.timeout(5000),
+  });
   if (!response.ok) {
     if (certCache) return certCache.certs;
     throw new Error(`Could not fetch Google signing certificates (HTTP ${response.status}).`);

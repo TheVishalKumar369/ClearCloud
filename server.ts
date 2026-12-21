@@ -73,7 +73,10 @@ function verifyLocalShareToken(token: string): { bucket: string; key: string } |
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  const SAFE_HOST_PATTERN = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/;
 
   const resolvePublicBaseUrl = (req: express.Request): string => {
     const configuredAppUrl = (process.env.APP_URL || '').trim();
@@ -84,12 +87,34 @@ async function startServer(): Promise<void> {
     ) {
       return configuredAppUrl.replace(/\/+$/, '');
     }
-    return `${req.protocol}://${req.get('host')}`;
+    const rawHost = (req.get('host') || '').trim();
+    const safeHost = SAFE_HOST_PATTERN.test(rawHost) ? rawHost : `localhost:${PORT}`;
+    const safeProto = req.protocol === 'https' ? 'https' : 'http';
+    return `${safeProto}://${safeHost}`;
+  };
+
+  const requireAuth = async (
+    req: express.Request,
+    res: express.Response
+  ): Promise<{ uid: string; email: string; name?: string } | null> => {
+    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return null;
+    }
+    return authResult.user;
+  };
+
+  const hasVerifiedAuth = async (req: express.Request): Promise<boolean> => {
+    if (!req.headers.authorization) return false;
+    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+    return authResult.ok;
   };
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
 
@@ -137,7 +162,9 @@ async function startServer(): Promise<void> {
     res.json(status);
   });
 
-  app.patch('/api/region', (req, res) => {
+  app.patch('/api/region', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const region = req.body?.region;
     if (!isValidRegion(region)) {
       res.status(400).json({ error: 'Invalid AWS region.' });
@@ -241,7 +268,7 @@ async function startServer(): Promise<void> {
     }
 
     const verified = await dodoPayments.verifyCheckout(
-      { sessionId, paymentId, subscriptionId },
+      { sessionId, paymentId, subscriptionId, expectedEmail: authResult.user.email },
       licenseManager
     );
     if (!verified.ok) {
@@ -352,6 +379,9 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/aws/cloudformation/verify-role', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+
     const acceptedLegalTerms = req.body?.acceptedLegalTerms === true;
     if (!acceptedLegalTerms) {
       res.status(400).json({
@@ -576,10 +606,11 @@ async function startServer(): Promise<void> {
   });
 
   // ---- Overview ----
-  app.get('/api/overview', async (_req, res) => {
+  app.get('/api/overview', async (req, res) => {
     const state = store.getState();
     const status = await aws.getStatus(state.defaultRegion);
-    const liveBuckets = status.mode === 'aws-live' ? await aws.listS3Buckets(status.region) : null;
+    const canReadLiveAws = status.mode === 'aws-live' && (await hasVerifiedAuth(req));
+    const liveBuckets = canReadLiveAws ? await aws.listS3Buckets(status.region) : null;
     const buckets = liveBuckets ?? store.listLocalBuckets();
     const costs = store.computeLocalCostOverview();
 
@@ -639,7 +670,9 @@ async function startServer(): Promise<void> {
     res.json({ sites: store.getState().sites });
   });
 
-  app.post('/api/sites', (req, res) => {
+  app.post('/api/sites', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!name || name.length > 64) {
       res.status(400).json({ error: 'Site name is required (max 64 characters).' });
@@ -731,7 +764,9 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/sites/:id/redeploy', (req, res) => {
+  app.post('/api/sites/:id/redeploy', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const note = typeof req.body?.note === 'string' ? req.body.note.slice(0, 140) : '';
     const files = Array.isArray(req.body?.files) ? req.body.files : undefined;
     const site = store.redeploySite(req.params.id, note, files);
@@ -742,7 +777,9 @@ async function startServer(): Promise<void> {
     res.json({ site });
   });
 
-  app.post('/api/sites/:id/rollback', (req, res) => {
+  app.post('/api/sites/:id/rollback', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const version = Number(req.body?.version);
     if (!Number.isInteger(version) || version < 1) {
       res.status(400).json({ error: 'Valid revision version is required.' });
@@ -756,7 +793,9 @@ async function startServer(): Promise<void> {
     res.json({ site });
   });
 
-  app.post('/api/sites/:id/purge-cache', (req, res) => {
+  app.post('/api/sites/:id/purge-cache', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const site = store.purgeSiteCache(req.params.id);
     if (!site) {
       res.status(404).json({ error: 'Static site not found.' });
@@ -765,7 +804,9 @@ async function startServer(): Promise<void> {
     res.json({ site });
   });
 
-  app.delete('/api/sites/:id', (req, res) => {
+  app.delete('/api/sites/:id', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const ok = store.deleteSite(req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Static site not found.' });
@@ -798,7 +839,9 @@ async function startServer(): Promise<void> {
     res.json({ services: store.getState().services });
   });
 
-  app.post('/api/services', (req, res) => {
+  app.post('/api/services', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!name || name.length > 64) {
       res.status(400).json({ error: 'Service name is required (max 64 characters).' });
@@ -884,7 +927,9 @@ async function startServer(): Promise<void> {
     res.status(201).json({ service });
   });
 
-  app.post('/api/services/:id/action', (req, res) => {
+  app.post('/api/services/:id/action', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const action = req.body?.action;
     if (!['pause', 'start', 'redeploy', 'rollback'].includes(action)) {
       res.status(400).json({ error: 'Unsupported service action.' });
@@ -901,7 +946,9 @@ async function startServer(): Promise<void> {
     res.json({ service });
   });
 
-  app.put('/api/services/:id/env', (req, res) => {
+  app.put('/api/services/:id/env', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const rawEnv: unknown[] = Array.isArray(req.body?.envVars) ? req.body.envVars : [];
     const envVars: ServiceEnvVar[] = rawEnv
       .filter(
@@ -927,7 +974,9 @@ async function startServer(): Promise<void> {
     res.json({ service });
   });
 
-  app.delete('/api/services/:id', (req, res) => {
+  app.delete('/api/services/:id', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const ok = store.deleteService(req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Service not found.' });
@@ -937,10 +986,10 @@ async function startServer(): Promise<void> {
   });
 
   // ---- S3 Storage Manager ----
-  app.get('/api/s3/buckets', async (_req, res) => {
+  app.get('/api/s3/buckets', async (req, res) => {
     const state = store.getState();
     const status = await aws.getStatus(state.defaultRegion);
-    if (status.mode === 'aws-live') {
+    if (status.mode === 'aws-live' && (await hasVerifiedAuth(req))) {
       const liveBuckets = await aws.listS3Buckets(status.region);
       if (liveBuckets) {
         res.json({ buckets: liveBuckets, mode: 'aws-live' });
@@ -951,6 +1000,8 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/s3/buckets', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const rawName = typeof req.body?.name === 'string' ? req.body.name : '';
     const name = normalizeSlug(rawName);
     if (!isValidBucketOrSlug(name)) {
@@ -992,7 +1043,9 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.patch('/api/s3/buckets/:bucket/settings', (req, res) => {
+  app.patch('/api/s3/buckets/:bucket/settings', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const bucketName = req.params.bucket;
     if (!isValidBucketOrSlug(bucketName)) {
       res.status(400).json({ error: 'Invalid bucket name.' });
@@ -1013,6 +1066,8 @@ async function startServer(): Promise<void> {
   });
 
   app.delete('/api/s3/buckets/:bucket', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const bucketName = req.params.bucket;
     if (!isValidBucketOrSlug(bucketName)) {
       res.status(400).json({ error: 'Invalid bucket name.' });
@@ -1044,7 +1099,7 @@ async function startServer(): Promise<void> {
       return;
     }
     const status = await aws.getStatus(store.getState().defaultRegion);
-    if (status.mode === 'aws-live') {
+    if (status.mode === 'aws-live' && (await hasVerifiedAuth(req))) {
       const liveObjects = await aws.listS3Objects(bucketName, status.region);
       if (liveObjects) {
         res.json({ objects: liveObjects });
@@ -1055,6 +1110,8 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/s3/buckets/:bucket/upload', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const bucketName = req.params.bucket;
     if (!isValidBucketOrSlug(bucketName)) {
       res.status(400).json({ error: 'Invalid bucket name.' });
@@ -1104,6 +1161,8 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/s3/buckets/:bucket/folder', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const bucketName = req.params.bucket;
     if (!isValidBucketOrSlug(bucketName)) {
       res.status(400).json({ error: 'Invalid bucket name.' });
@@ -1137,6 +1196,8 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/s3/buckets/:bucket/download', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const bucketName = req.params.bucket;
     const key = typeof req.query.key === 'string' ? req.query.key : '';
     if (!isValidBucketOrSlug(bucketName)) {
@@ -1164,12 +1225,15 @@ async function startServer(): Promise<void> {
       return;
     }
     const filename = path.basename(filePath).replace(/["\r\n]/g, '_');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Content-Type', guessContentType(filePath));
     res.sendFile(filePath);
   });
 
   app.post('/api/s3/buckets/:bucket/presign', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const bucketName = req.params.bucket;
     const key = typeof req.body?.key === 'string' ? req.body.key : '';
     const expiresInSeconds = Math.max(60, Math.min(86400, Number(req.body?.expiresInSeconds || 3600)));
@@ -1200,7 +1264,7 @@ async function startServer(): Promise<void> {
     }
 
     const token = signLocalShareToken(bucketName, safeKey, Date.now() + expiresInSeconds * 1000);
-    const origin = `${req.protocol}://${req.get('host')}`;
+    const origin = resolvePublicBaseUrl(req);
     res.json({ url: `${origin}/api/s3/shared/${token}`, expiresInSeconds });
   });
 
@@ -1216,12 +1280,15 @@ async function startServer(): Promise<void> {
       return;
     }
     const filename = path.basename(filePath).replace(/["\r\n]/g, '_');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Content-Type', guessContentType(filePath));
     res.sendFile(filePath);
   });
 
   app.delete('/api/s3/buckets/:bucket/object', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const bucketName = req.params.bucket;
     const key = typeof req.query.key === 'string' ? req.query.key : '';
     if (!isValidBucketOrSlug(bucketName)) {
@@ -1233,11 +1300,12 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Invalid object key.' });
       return;
     }
+    const normalizedAwsKey = key.endsWith('/') ? `${safeKey}/` : safeKey;
 
     const status = await aws.getStatus(store.getState().defaultRegion);
     if (status.mode === 'aws-live') {
       try {
-        await aws.deleteS3Object(bucketName, key, status.region);
+        await aws.deleteS3Object(bucketName, normalizedAwsKey, status.region);
         res.json({ deleted: true });
         return;
       } catch (err) {
@@ -1246,7 +1314,7 @@ async function startServer(): Promise<void> {
       }
     }
 
-    const ok = store.deleteLocalObject(bucketName, key);
+    const ok = store.deleteLocalObject(bucketName, safeKey);
     if (!ok) {
       res.status(404).json({ error: 'Object not found.' });
       return;
@@ -1255,11 +1323,11 @@ async function startServer(): Promise<void> {
   });
 
   // ---- Costs & Guardrails ----
-  app.get('/api/costs', async (_req, res) => {
+  app.get('/api/costs', async (req, res) => {
     const localCosts = store.computeLocalCostOverview();
     const status = await aws.getStatus(store.getState().defaultRegion);
 
-    if (status.mode === 'aws-live') {
+    if (status.mode === 'aws-live' && (await hasVerifiedAuth(req))) {
       const liveCost = await aws.getLiveCostSummary();
       if (liveCost) {
         const dayCount = Math.max(1, liveCost.dailySeries.length);
@@ -1280,7 +1348,9 @@ async function startServer(): Promise<void> {
     res.json(localCosts);
   });
 
-  app.patch('/api/costs/budget', (req, res) => {
+  app.patch('/api/costs/budget', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const budgetCapUsd = typeof req.body?.budgetCapUsd === 'number' ? req.body.budgetCapUsd : undefined;
     const alertThresholds = Array.isArray(req.body?.alertThresholds)
       ? req.body.alertThresholds
@@ -1289,7 +1359,9 @@ async function startServer(): Promise<void> {
     res.json(store.computeLocalCostOverview());
   });
 
-  app.post('/api/costs/idle/:id/cleanup', (req, res) => {
+  app.post('/api/costs/idle/:id/cleanup', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const updated = store.cleanupIdleResource(req.params.id);
     if (!updated) {
       res.status(404).json({ error: 'Idle resource not found.' });
@@ -1298,7 +1370,9 @@ async function startServer(): Promise<void> {
     res.json({ resource: updated, costs: store.computeLocalCostOverview() });
   });
 
-  app.post('/api/costs/idle/cleanup-all', (_req, res) => {
+  app.post('/api/costs/idle/cleanup-all', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const reclaimedUsd = store.cleanupAllIdleResources();
     res.json({ reclaimedUsd, costs: store.computeLocalCostOverview() });
   });

@@ -50,6 +50,11 @@ import {
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import {
+  AwsTrustMiniDiagram,
+  SimpleStepsFlowSvg,
+  TemplateMiniDiagram,
+} from './VisualDiagrams';
+import {
   ACCOUNT_PROFILES,
   AWS_REGIONS,
   BEDROCK_MODELS,
@@ -701,6 +706,9 @@ export function GuidedModeWorkspace({
             })}
           </nav>
 
+          {/* Visual 3-Step Flow Guide */}
+          <SimpleStepsFlowSvg activeStep={activeStep} />
+
           {/* Quiet Cost & Protection Footer */}
           <div className="space-y-2 border-t border-[#e6decb] pt-4 text-xs dark:border-[#221d18]">
             <div className="flex items-center justify-between">
@@ -722,13 +730,22 @@ export function GuidedModeWorkspace({
                   : 'Cloud backup active'
                 : 'Auto-saved locally'}
             </p>
-            <div className="flex items-center gap-2 pt-1 text-[11px] text-stone-500 dark:text-stone-400">
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-stone-500 dark:text-stone-400">
+              <a
+                href="/docs"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-orange-700 underline-offset-2 hover:underline dark:text-orange-400"
+              >
+                Docs ↗
+              </a>
+              <span>·</span>
               <button
                 type="button"
                 onClick={() => onOpenLegal('privacy')}
                 className="underline-offset-2 hover:text-stone-900 hover:underline dark:hover:text-orange-300"
               >
-                Privacy Policy
+                Privacy
               </button>
               <span>·</span>
               <button
@@ -852,7 +869,8 @@ export function GuidedModeWorkspace({
                       }}
                       className="glow-card-hover group flex flex-col justify-between rounded-2xl border border-[#e6decb] bg-[#fffdf8] p-4.5 text-left transition-all hover:border-orange-500 dark:border-[#24201c] dark:bg-[#0e0d0c] dark:hover:border-orange-500/80"
                     >
-                      <div>
+                      <div className="w-full">
+                        <TemplateMiniDiagram templateId={tpl.id} />
                         <div className="flex items-start justify-between gap-2">
                           <h3 className="font-display text-sm font-semibold text-stone-950 group-hover:text-orange-700 dark:text-stone-100 dark:group-hover:text-orange-300">
                             {tpl.title}
@@ -1923,6 +1941,9 @@ export function GuidedModeWorkspace({
                     </p>
                   </div>
 
+                  {/* Visual 1-Hour Temporary AWS Pass Bridge */}
+                  <AwsTrustMiniDiagram compact />
+
                   {/* AWS Connection Row */}
                   {(() => {
                     const activeConn = cloudConnections.find(
@@ -2128,9 +2149,13 @@ export function GuidedModeWorkspace({
                         >
                           <span>Plans &amp; Pricing</span>
                         </button>
-                        {serverCosts && (
+                        {serverCosts?.source === 'aws' ? (
                           <span className="ml-auto font-mono text-[11px] text-stone-500 tabular-nums">
-                            MTD: ${serverCosts.mtdSpendUsd.toFixed(2)}
+                            AWS MTD: ${serverCosts.mtdSpendUsd.toFixed(2)}
+                          </span>
+                        ) : (
+                          <span className="ml-auto font-mono text-[11px] text-stone-500 tabular-nums">
+                            Practice ($0 AWS)
                           </span>
                         )}
                       </div>

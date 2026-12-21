@@ -67,10 +67,12 @@ export async function fetchServerStatus(): Promise<ServerAwsStatus | null> {
 }
 
 export async function updateServerRegion(region: AwsRegion): Promise<void> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) return;
   try {
     await fetch('/api/region', {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ region }),
     });
   } catch {
@@ -80,7 +82,10 @@ export async function updateServerRegion(region: AwsRegion): Promise<void> {
 
 export async function fetchServerCosts(): Promise<ServerCostSummary | null> {
   try {
-    const res = await fetch('/api/costs');
+    const authHeaders = await getFirebaseAuthHeaders();
+    const res = await fetch('/api/costs', {
+      headers: authHeaders ? { Authorization: authHeaders.Authorization } : undefined,
+    });
     if (!res.ok) return null;
     return (await res.json()) as ServerCostSummary;
   } catch {
@@ -89,10 +94,12 @@ export async function fetchServerCosts(): Promise<ServerCostSummary | null> {
 }
 
 export async function updateServerBudget(budgetCapUsd: number): Promise<void> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) return;
   try {
     await fetch('/api/costs/budget', {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ budgetCapUsd }),
     });
   } catch {
@@ -105,7 +112,10 @@ export async function fetchServerS3Buckets(): Promise<{
   mode: 'aws-live' | 'local-workspace';
 } | null> {
   try {
-    const res = await fetch('/api/s3/buckets');
+    const authHeaders = await getFirebaseAuthHeaders();
+    const res = await fetch('/api/s3/buckets', {
+      headers: authHeaders ? { Authorization: authHeaders.Authorization } : undefined,
+    });
     if (!res.ok) return null;
     return (await res.json()) as {
       buckets: ServerS3Bucket[];
@@ -121,10 +131,12 @@ export async function createServerS3Bucket(
   region: AwsRegion,
   corsEnabled = true
 ): Promise<boolean> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) return false;
   try {
     const res = await fetch('/api/s3/buckets', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         name,
         region,
@@ -142,7 +154,10 @@ export async function fetchServerS3Objects(
   bucketName: string
 ): Promise<ServerS3Object[] | null> {
   try {
-    const res = await fetch(`/api/s3/buckets/${encodeURIComponent(bucketName)}/objects`);
+    const authHeaders = await getFirebaseAuthHeaders();
+    const res = await fetch(`/api/s3/buckets/${encodeURIComponent(bucketName)}/objects`, {
+      headers: authHeaders ? { Authorization: authHeaders.Authorization } : undefined,
+    });
     if (!res.ok) return null;
     const data = (await res.json()) as { objects: ServerS3Object[] };
     return data.objects;
@@ -156,10 +171,12 @@ export async function uploadServerS3File(
   key: string,
   contentBase64: string
 ): Promise<boolean> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) return false;
   try {
     const res = await fetch(`/api/s3/buckets/${encodeURIComponent(bucketName)}/upload`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ key, contentBase64 }),
     });
     return res.ok;
@@ -172,10 +189,12 @@ export async function deleteServerS3Object(
   bucketName: string,
   key: string
 ): Promise<boolean> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) return false;
   try {
     const res = await fetch(
       `/api/s3/buckets/${encodeURIComponent(bucketName)}/object?key=${encodeURIComponent(key)}`,
-      { method: 'DELETE' }
+      { method: 'DELETE', headers: { Authorization: headers.Authorization } }
     );
     return res.ok;
   } catch {
@@ -187,10 +206,12 @@ export async function createServerPresignedUrl(
   bucketName: string,
   key: string
 ): Promise<string | null> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) return null;
   try {
     const res = await fetch(`/api/s3/buckets/${encodeURIComponent(bucketName)}/presign`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ key, expiresInSeconds: 3600 }),
     });
     if (!res.ok) return null;
@@ -473,10 +494,17 @@ export async function verifyAwsRoleArn(
   accountId?: string;
   message: string;
 }> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) {
+    return {
+      verified: false,
+      message: 'Please sign in with Google before connecting an AWS account.',
+    };
+  }
   try {
     const res = await fetch('/api/aws/cloudformation/verify-role', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ roleArn, externalId, region, acceptedLegalTerms }),
     });
     const data = (await res.json()) as {

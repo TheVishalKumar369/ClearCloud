@@ -13,6 +13,7 @@ import {
   TemplateCategory,
   TemplateId,
 } from '../data/canvasTemplates';
+import { TemplateMiniDiagram } from './VisualDiagrams';
 
 interface TemplatesModalProps {
   isOpen: boolean;
@@ -215,7 +216,11 @@ export function TemplatesModal({
                         )}
                       </div>
 
-                      <h3 className="mt-2 font-display text-sm font-semibold text-stone-950 group-hover:text-orange-700 dark:text-stone-100 dark:group-hover:text-orange-300">
+                      <div className="mt-2.5">
+                        <TemplateMiniDiagram templateId={item.id} />
+                      </div>
+
+                      <h3 className="font-display text-sm font-semibold text-stone-950 group-hover:text-orange-700 dark:text-stone-100 dark:group-hover:text-orange-300">
                         {item.title}
                       </h3>
 
