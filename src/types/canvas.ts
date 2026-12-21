@@ -1,6 +1,7 @@
 export type AwsRegion = 'us-east-1' | 'us-west-2' | 'eu-central-1' | 'ap-south-1';
 
 export type BlockKind =
+  | 'container'
   | 'website'
   | 'api'
   | 'function'
@@ -20,6 +21,26 @@ export type PlanTier = 'free' | 'pro' | 'team';
 export type AccountProfile = 'dev-sandbox' | 'staging-aws' | 'prod-aws';
 
 export type AutoSleepPolicy = 'off' | '7d' | '14d';
+
+export type DockerBlueprint = 'web-app' | 'ai-bot' | 'full-stack' | 'worker' | 'github';
+
+export type DockerRuntime = 'node' | 'python' | 'static' | 'custom-dockerfile';
+
+export type DockerSizeTier = 'starter' | 'growth' | 'scale';
+
+export interface DockerBoxConfig {
+  blueprint: DockerBlueprint;
+  runtime: DockerRuntime;
+  sizeTier: DockerSizeTier;
+  port: number;
+  githubUrl?: string;
+  detectedStack?: string;
+  autoPause: boolean;
+  exposePublicUrl: boolean;
+  awsServiceArn?: string;
+  ecrRepoUri?: string;
+  liveAwsDeployed?: boolean;
+}
 
 export interface BlockEnvVar {
   key: string;
@@ -64,6 +85,7 @@ export interface CanvasBlock {
   authProvider?: string;
   tableBillingMode?: string;
   indexedDocs?: number;
+  dockerConfig?: DockerBoxConfig;
   envVars: BlockEnvVar[];
   files?: BlockFileItem[];
   logs: BlockLogEntry[];

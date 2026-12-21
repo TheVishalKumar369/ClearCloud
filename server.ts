@@ -7,11 +7,13 @@ import { createServer as createViteServer } from 'vite';
 import { AwsBridge } from './server/awsBridge.ts';
 import {
   buildCloudFormationBundle,
+  isValidAccessMode,
   isValidExternalId,
   isValidIamRoleArn,
   verifyAwsCrossAccountRole,
 } from './server/awsOnboarding.ts';
 import { DodoPaymentsService } from './server/dodoPayments.ts';
+import { verifyFirebaseIdToken } from './server/firebaseAuth.ts';
 import { LicenseManager } from './server/licenseManager.ts';
 import {
   buildTemplateHtml,
@@ -150,20 +152,16 @@ async function startServer(): Promise<void> {
     res.json(licenseManager.getStatus());
   });
 
-  app.post('/api/license/activate', (req, res) => {
+  app.post('/api/license/activate', async (req, res) => {
+    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
     const rawKey = typeof req.body?.licenseKey === 'string' ? req.body.licenseKey : '';
     const result = licenseManager.activateKey(rawKey);
     if (!result.ok) {
       res.status(400).json({ error: result.error, status: result.status });
-      return;
-    }
-    res.json({ status: result.status });
-  });
-
-  app.post('/api/license/deactivate', (_req, res) => {
-    const result = licenseManager.deactivate();
-    if (!result.ok) {
-      res.status(409).json({ error: result.error, status: result.status });
       return;
     }
     res.json({ status: result.status });
@@ -188,19 +186,20 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/billing/checkout', async (req, res) => {
-    const tier = req.body?.tier === 'team' ? 'team' : 'pro';
-    const billingCycle = req.body?.billingCycle === 'monthly' ? 'monthly' : 'yearly';
-    const customerEmail =
-      typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim() : '';
-    const customerName =
-      typeof req.body?.customerName === 'string'
-        ? req.body.customerName.trim().slice(0, 120)
-        : undefined;
-
-    if (!customerEmail || customerEmail.length > 200 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
-      res.status(400).json({ error: 'Please enter a valid billing email address for your receipt.' });
+    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
       return;
     }
+
+    const tier = req.body?.tier === 'team' ? 'team' : 'pro';
+    const billingCycle = req.body?.billingCycle === 'monthly' ? 'monthly' : 'yearly';
+    const customerEmail = authResult.user.email;
+    const customerName =
+      authResult.user.name ||
+      (typeof req.body?.customerName === 'string'
+        ? req.body.customerName.trim().slice(0, 120)
+        : undefined);
 
     const safeBaseUrl = resolvePublicBaseUrl(req);
     const returnUrl = `${safeBaseUrl}/?billing=success&provider=dodo&tier=${tier}`;
@@ -225,6 +224,12 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/billing/verify-session', async (req, res) => {
+    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ verified: false, error: authResult.error });
+      return;
+    }
+
     const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
     const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId.trim() : '';
     const subscriptionId =
@@ -258,14 +263,13 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/billing/restore', async (req, res) => {
-    const customerEmail =
-      typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim() : '';
-    if (!customerEmail || customerEmail.length > 200 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
-      res.status(400).json({ error: 'Please enter the billing email address used during checkout.' });
+    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ verified: false, error: authResult.error });
       return;
     }
 
-    const restored = await dodoPayments.restorePurchaseByEmail(customerEmail, licenseManager);
+    const restored = await dodoPayments.restorePurchaseByEmail(authResult.user.email, licenseManager);
     if (!restored.ok) {
       res.status(404).json({
         verified: false,
@@ -294,19 +298,20 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/billing/dodo/checkout', async (req, res) => {
-    const tier = req.body?.tier === 'team' ? 'team' : 'pro';
-    const billingCycle = req.body?.billingCycle === 'monthly' ? 'monthly' : 'yearly';
-    const customerEmail =
-      typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim() : '';
-    const customerName =
-      typeof req.body?.customerName === 'string'
-        ? req.body.customerName.trim().slice(0, 120)
-        : undefined;
-
-    if (!customerEmail || customerEmail.length > 200 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
-      res.status(400).json({ error: 'Please enter a valid email address for your Dodo Payments receipt.' });
+    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
       return;
     }
+
+    const tier = req.body?.tier === 'team' ? 'team' : 'pro';
+    const billingCycle = req.body?.billingCycle === 'monthly' ? 'monthly' : 'yearly';
+    const customerEmail = authResult.user.email;
+    const customerName =
+      authResult.user.name ||
+      (typeof req.body?.customerName === 'string'
+        ? req.body.customerName.trim().slice(0, 120)
+        : undefined);
 
     const safeBaseUrl = resolvePublicBaseUrl(req);
     const returnUrl = `${safeBaseUrl}/?billing=success&provider=dodo&tier=${tier}`;
@@ -341,11 +346,21 @@ async function startServer(): Promise<void> {
       : store.getState().defaultRegion;
     const providedExtId =
       typeof req.query.externalId === 'string' ? req.query.externalId : undefined;
-    const bundle = buildCloudFormationBundle(region, providedExtId);
+    const accessMode = isValidAccessMode(req.query.mode) ? req.query.mode : 'read-only';
+    const bundle = buildCloudFormationBundle(region, providedExtId, accessMode);
     res.json(bundle);
   });
 
   app.post('/api/aws/cloudformation/verify-role', async (req, res) => {
+    const acceptedLegalTerms = req.body?.acceptedLegalTerms === true;
+    if (!acceptedLegalTerms) {
+      res.status(400).json({
+        error:
+          'You must read and accept the MyClearCloud Privacy Policy and Terms of Service before connecting an AWS account.',
+      });
+      return;
+    }
+
     const roleArn = typeof req.body?.roleArn === 'string' ? req.body.roleArn.trim() : '';
     const externalId = typeof req.body?.externalId === 'string' ? req.body.externalId.trim() : '';
     const region = isValidRegion(req.body?.region)
@@ -355,7 +370,7 @@ async function startServer(): Promise<void> {
     if (!isValidIamRoleArn(roleArn)) {
       res.status(400).json({
         error:
-          'Invalid IAM Role ARN. Expected format: arn:aws:iam::123456789012:role/ClearCloudControlPlaneRole',
+          'Invalid IAM Role ARN. Expected format: arn:aws:iam::123456789012:role/MyClearCloudReadOnlyRole',
       });
       return;
     }
@@ -368,6 +383,192 @@ async function startServer(): Promise<void> {
 
     const result = await verifyAwsCrossAccountRole(roleArn, externalId, region);
     if (!result.verified) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  // ---- Docker App Box (Live AWS Deploy & Safe Public GitHub Stack Detection) ----
+  app.post('/api/containers/inspect-github', async (req, res) => {
+    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({
+        error: 'Please sign in with Google to auto-detect a GitHub project.',
+      });
+      return;
+    }
+
+    const rawUrl = typeof req.body?.githubUrl === 'string' ? req.body.githubUrl.trim() : '';
+    const withProto = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+    let owner = '';
+    let repo = '';
+    try {
+      const parsed = new URL(withProto);
+      const host = parsed.hostname.toLowerCase();
+      if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || (host !== 'github.com' && host !== 'www.github.com')) {
+        res.status(400).json({ error: 'Please paste a public github.com repository link.' });
+        return;
+      }
+      const parts = parsed.pathname.replace(/\.git$/i, '').split('/').filter(Boolean);
+      if (parts.length < 2) {
+        res.status(400).json({ error: 'Please include both the owner and repository name (github.com/owner/repo).' });
+        return;
+      }
+      [owner, repo] = parts;
+      if (!/^[a-zA-Z0-9_.-]{1,100}$/.test(owner) || !/^[a-zA-Z0-9_.-]{1,100}$/.test(repo)) {
+        res.status(400).json({ error: 'Invalid GitHub repository link.' });
+        return;
+      }
+    } catch {
+      res.status(400).json({ error: 'Invalid GitHub repository URL.' });
+      return;
+    }
+
+    const safeOwner = encodeURIComponent(owner);
+    const safeRepo = encodeURIComponent(repo);
+    const ghHeaders = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'MyClearCloud-AppBox/1.0',
+    };
+
+    try {
+      const [repoRes, contentsRes] = await Promise.all([
+        fetch(`https://api.github.com/repos/${safeOwner}/${safeRepo}`, {
+          headers: ghHeaders,
+          signal: AbortSignal.timeout(5000),
+        }),
+        fetch(`https://api.github.com/repos/${safeOwner}/${safeRepo}/contents`, {
+          headers: ghHeaders,
+          signal: AbortSignal.timeout(5000),
+        }),
+      ]);
+
+      if (!repoRes.ok) {
+        res.status(404).json({
+          error: 'Could not read this GitHub repo. Make sure it is public, or pick your app type manually.',
+        });
+        return;
+      }
+
+      const repoMeta = (await repoRes.json()) as {
+        name?: string;
+        description?: string | null;
+        language?: string | null;
+        default_branch?: string;
+      };
+      const files = contentsRes.ok
+        ? ((await contentsRes.json()) as { name?: string }[])
+        : [];
+      const names = new Set(
+        Array.isArray(files) ? files.map((f) => (f.name || '').toLowerCase()) : []
+      );
+
+      let runtime: 'node' | 'python' | 'static' | 'custom-dockerfile' = 'node';
+      let port = 3000;
+      let detectedStack = 'JavaScript / Web App';
+
+      if (names.has('dockerfile')) {
+        runtime = 'custom-dockerfile';
+        port = 8080;
+        detectedStack = 'Includes its own App Box setup (Dockerfile)';
+      } else if (names.has('requirements.txt') || names.has('pyproject.toml') || (repoMeta.language || '').toLowerCase() === 'python') {
+        runtime = 'python';
+        port = 8000;
+        detectedStack = 'Python / AI App';
+      } else if (names.has('package.json')) {
+        runtime = 'node';
+        port = 3000;
+        detectedStack = names.has('next.config.js') || names.has('next.config.mjs') || names.has('next.config.ts')
+          ? 'Next.js Web App'
+          : names.has('vite.config.ts') || names.has('vite.config.js')
+            ? 'React / Vite Web App'
+            : 'Node.js Web App';
+      } else if (names.has('index.html')) {
+        runtime = 'static';
+        port = 80;
+        detectedStack = 'Simple Static Website';
+      }
+
+      res.json({
+        ok: true,
+        normalizedUrl: `https://github.com/${owner}/${repo}`,
+        suggestedName: normalizeSlug(repoMeta.name || repo),
+        runtime,
+        port,
+        detectedStack,
+        description: typeof repoMeta.description === 'string' ? repoMeta.description.slice(0, 140) : '',
+      });
+    } catch {
+      res.status(502).json({
+        error: 'GitHub took too long to respond. You can still save the link and pick your app type manually.',
+      });
+    }
+  });
+
+  app.post('/api/containers/deploy', async (req, res) => {
+    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
+
+    const rawName = typeof req.body?.name === 'string' ? req.body.name : '';
+    const slug = normalizeSlug(rawName);
+    if (!isValidBucketOrSlug(slug)) {
+      res.status(400).json({ error: 'App Box name must be 3–60 letters, numbers, or hyphens.' });
+      return;
+    }
+    const region = isValidRegion(req.body?.region) ? req.body.region : store.getState().defaultRegion;
+    const rawPort = Number(req.body?.port || 3000);
+    const port =
+      Number.isInteger(rawPort) && (rawPort === 80 || rawPort === 443 || (rawPort >= 1024 && rawPort <= 65535))
+        ? rawPort
+        : 3000;
+    const sizeTier: 'starter' | 'growth' | 'scale' =
+      req.body?.sizeTier === 'scale' || req.body?.sizeTier === 'growth' ? req.body.sizeTier : 'starter';
+    const exposePublicUrl = req.body?.exposePublicUrl !== false;
+
+    const envVars: Record<string, string> = {};
+    if (Array.isArray(req.body?.envVars)) {
+      for (const item of req.body.envVars.slice(0, 25)) {
+        if (
+          item &&
+          typeof item.key === 'string' &&
+          /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(item.key.trim()) &&
+          typeof item.value === 'string'
+        ) {
+          envVars[item.key.trim()] = item.value.slice(0, 300);
+        }
+      }
+    }
+
+    const result = await aws.deployAppBoxToAws({
+      slug,
+      region,
+      port,
+      sizeTier,
+      exposePublicUrl,
+      envVars,
+    });
+    res.json(result);
+  });
+
+  app.post('/api/containers/power', async (req, res) => {
+    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
+    const action = req.body?.action === 'pause' ? 'pause' : req.body?.action === 'resume' ? 'resume' : null;
+    const serviceArn = typeof req.body?.serviceArn === 'string' ? req.body.serviceArn.trim() : '';
+    const region = isValidRegion(req.body?.region) ? req.body.region : store.getState().defaultRegion;
+    if (!action || !serviceArn) {
+      res.status(400).json({ error: 'Missing App Box power action or AWS service reference.' });
+      return;
+    }
+    const result = await aws.toggleAppBoxPowerOnAws(action, serviceArn, region);
+    if (!result.ok) {
       res.status(400).json(result);
       return;
     }
@@ -1106,7 +1307,7 @@ async function startServer(): Promise<void> {
   app.get('/api/export/blueprint', (_req, res) => {
     const state = store.getState();
     const blueprint = {
-      generator: 'ClearCloud Fair-Code AWS Blueprint',
+      generator: 'MyClearCloud Fair-Code AWS Blueprint',
       exportedAt: new Date().toISOString(),
       defaultRegion: state.defaultRegion,
       resources: {
@@ -1165,7 +1366,7 @@ async function startServer(): Promise<void> {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ClearCloud server listening on http://0.0.0.0:${PORT}`);
+    console.log(`MyClearCloud server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

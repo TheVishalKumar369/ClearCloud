@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   BookOpen,
+  Box,
   ChevronDown,
   ChevronUp,
   Cpu,
@@ -22,6 +23,7 @@ interface GuidedBlockModalProps {
   region: AwsRegion;
   initialKind?: BlockKind;
   existingBlocks: CanvasBlock[];
+  showTechDetails: boolean;
   onClose: () => void;
   onLaunch: (payload: {
     kind: BlockKind;
@@ -32,19 +34,25 @@ interface GuidedBlockModalProps {
 }
 
 const PLAIN_TITLES: Record<BlockKind, { title: string; subtitle: string }> = {
-  website: { title: 'Website', subtitle: 'Public pages visitors open in their browser' },
-  api: { title: 'App Brain', subtitle: 'Handles forms, orders, and business logic' },
-  storage: { title: 'File Folder', subtitle: 'Stores photos, PDFs, and downloads safely' },
-  database: { title: 'Main Records', subtitle: 'Saves customers, orders, and accounts' },
-  function: { title: 'Background Task', subtitle: 'Sends emails, alerts, and small automations' },
-  bedrock: { title: 'AI Assistant', subtitle: 'Answers questions with privacy protection on' },
-  knowledgebase: { title: 'Help Docs Memory', subtitle: 'Lets AI read your uploaded PDFs & guides' },
-  cognito: { title: 'User Sign-In', subtitle: 'Passwords and Google login built in' },
-  dynamodb: { title: 'Fast Memory', subtitle: 'Remembers chats, bookings, and quick lists' },
+  container: {
+    title: 'App Box (Docker)',
+    subtitle: 'Packs any app or GitHub project in Docker to run & launch live',
+  },
+  website: { title: 'Website (CloudFront)', subtitle: 'Public pages visitors open in their browser' },
+  api: { title: 'App Server (API)', subtitle: 'Handles forms, orders, and business logic' },
+  storage: { title: 'File Storage (S3)', subtitle: 'Stores photos, PDFs, and downloads safely' },
+  database: { title: 'Database (PostgreSQL)', subtitle: 'Saves customers, orders, and accounts' },
+  function: { title: 'Background Task (Lambda)', subtitle: 'Sends emails, alerts, and small automations' },
+  bedrock: { title: 'AI Assistant (Bedrock)', subtitle: 'Answers questions with privacy protection on' },
+  knowledgebase: { title: 'Docs Search (AI RAG)', subtitle: 'Lets AI read your uploaded PDFs & guides' },
+  cognito: { title: 'User Sign-In (Cognito)', subtitle: 'Passwords and Google login built in' },
+  dynamodb: { title: 'Fast Table (DynamoDB)', subtitle: 'Remembers chats, bookings, and quick lists' },
 };
 
 function KindIcon({ kind }: { kind: BlockKind }) {
   switch (kind) {
+    case 'container':
+      return <Box className="h-4.5 w-4.5 text-orange-600 dark:text-orange-400" />;
     case 'website':
       return <Globe className="h-4.5 w-4.5 text-orange-600 dark:text-orange-400" />;
     case 'api':
@@ -70,6 +78,7 @@ export function GuidedBlockModal({
   isOpen,
   initialKind,
   existingBlocks,
+  showTechDetails,
   onClose,
   onLaunch,
 }: GuidedBlockModalProps) {
@@ -148,7 +157,7 @@ export function GuidedBlockModal({
               Add to your app
             </h2>
             <p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
-              Click any part — ClearCloud names, secures, and connects it automatically.
+              Click any part — MyClearCloud names, secures, and connects it automatically.
             </p>
           </div>
 
@@ -188,7 +197,7 @@ export function GuidedBlockModal({
                         {plain.title}
                       </p>
                       <p className="mt-0.5 truncate text-xs text-stone-500 dark:text-stone-400">
-                        {plain.subtitle}
+                        {showTechDetails ? item.awsBacking : plain.subtitle}
                       </p>
                     </div>
                   </div>

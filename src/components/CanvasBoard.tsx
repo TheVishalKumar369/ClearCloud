@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
+  Box,
   CheckCircle2,
   Cpu,
   Database,
@@ -25,6 +26,11 @@ import {
   getBlockSecurityInfo,
   getWireIamAction,
 } from '../data/canvasTemplates';
+import {
+  PLAIN_KIND_COPY,
+  getPlainSecurityCopy,
+  getPlainWireLabel,
+} from '../data/dockerGenerator';
 import { BlockKind, CanvasBlock, CanvasWire } from '../types/canvas';
 
 interface CanvasBoardProps {
@@ -35,6 +41,7 @@ interface CanvasBoardProps {
   selectedBlockId: string | null;
   selectedWireId: string | null;
   xrayMode: boolean;
+  showTechDetails: boolean;
   activeTraceBlockIds: string[];
   errorTraceBlockIds: string[];
   activeTraceWireIds: string[];
@@ -55,6 +62,8 @@ interface CanvasBoardProps {
 
 function BlockIcon({ kind }: { kind: BlockKind }) {
   switch (kind) {
+    case 'container':
+      return <Box className="h-4 w-4 text-orange-600 dark:text-orange-400" />;
     case 'website':
       return <Globe className="h-4 w-4 text-orange-600 dark:text-orange-400" />;
     case 'api':
@@ -89,6 +98,7 @@ export function CanvasBoard({
   selectedBlockId,
   selectedWireId,
   xrayMode,
+  showTechDetails,
   activeTraceBlockIds,
   errorTraceBlockIds,
   activeTraceWireIds,
@@ -342,7 +352,9 @@ export function CanvasBoard({
         {showWireTip && !xrayMode && blocks.length >= 2 && (
           <div className="pointer-events-auto flex w-full max-w-xl items-center justify-between gap-3 rounded-xl border border-[#e6decb] bg-[#fffdf8]/95 px-3.5 py-2 text-xs text-stone-700 shadow-sm backdrop-blur-xs sm:w-auto dark:border-[#2a231d] dark:bg-[#0f0d0c]/95 dark:text-stone-200 dark:shadow-[0_0_24px_rgba(249,115,22,0.12)]">
             <span className="leading-snug">
-              Pull any right handle onto another block to auto-wire AWS permissions.
+              {showTechDetails
+                ? 'Pull any right handle onto another block to auto-wire AWS permissions.'
+                : 'Drag any right dot to another part to connect them automatically.'}
             </span>
             <button
               type="button"
@@ -357,7 +369,7 @@ export function CanvasBoard({
         {wiringFrom?.clickMode && activeWireSource && (
           <div className="pointer-events-auto flex w-full max-w-xl items-center justify-between gap-3 rounded-xl border border-orange-500/50 bg-orange-50 px-3.5 py-2 text-xs font-medium text-orange-950 shadow-sm sm:w-auto dark:border-orange-500/50 dark:bg-[#1a1008]/95 dark:text-orange-200 dark:shadow-[0_0_24px_rgba(249,115,22,0.28)]">
             <span className="truncate">
-              Connecting from <strong className="font-mono">{activeWireSource.name}</strong> — tap another block
+              Connecting from <strong className="font-mono">{activeWireSource.name}</strong> — tap another part
             </span>
             <button
               type="button"
@@ -378,10 +390,12 @@ export function CanvasBoard({
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
           <div className="pointer-events-auto max-w-sm rounded-2xl border border-[#e6decb] bg-[#fffdf8] p-7 text-center shadow-sm dark:border-[#29221c] dark:bg-[#0e0d0c] dark:shadow-[0_0_36px_rgba(249,115,22,0.12)]">
             <h2 className="text-lg font-semibold text-stone-900 dark:text-stone-100">
-              Your AWS canvas is empty
+              {showTechDetails ? 'Your AWS canvas is empty' : 'Your workspace is empty'}
             </h2>
             <p className="mt-1.5 text-sm text-stone-500 dark:text-stone-400">
-              Drag a block up from the bottom dock or click Add Block to start assembling your cloud stack.
+              {showTechDetails
+                ? 'Drag a block up from the bottom dock or click Add Block to start assembling your cloud stack.'
+                : 'Drag any part up from the bottom bar or click Add Part to start building your app.'}
             </p>
             <button
               type="button"
@@ -389,7 +403,7 @@ export function CanvasBoard({
               className="glow-orange-cta mt-5 inline-flex h-10 items-center gap-2 rounded-lg bg-orange-600 px-5 text-sm font-medium text-white transition-colors hover:bg-orange-500 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
             >
               <Plus className="h-4 w-4" />
-              <span>Add First Block</span>
+              <span>{showTechDetails ? 'Add First Block' : 'Add First Part'}</span>
             </button>
           </div>
         </div>
@@ -519,7 +533,8 @@ export function CanvasBoard({
             (wiringFrom?.clickMode && wiringFrom.sourceId !== block.id);
           const isFileDrop = fileDropTargetId === block.id;
           const isSleeping = block.status === 'Sleeping';
-          const secInfo = getBlockSecurityInfo(block);
+          const rawSecInfo = getBlockSecurityInfo(block);
+          const secInfo = showTechDetails ? rawSecInfo : getPlainSecurityCopy(block, rawSecInfo);
 
           return (
             <div
@@ -624,7 +639,7 @@ export function CanvasBoard({
                       {block.name}
                     </p>
                     <p className="truncate text-[11px] text-stone-500 dark:text-stone-400">
-                      {block.awsBacking}
+                      {showTechDetails ? block.awsBacking : PLAIN_KIND_COPY[block.kind].friendlyName}
                     </p>
                   </div>
                 </div>
@@ -636,8 +651,8 @@ export function CanvasBoard({
                       e.stopPropagation();
                       onToggleSleep(block.id);
                     }}
-                    title={isSleeping ? 'Wake service' : 'Sleep service to save cost'}
-                    aria-label={isSleeping ? `Wake ${block.name}` : `Sleep ${block.name}`}
+                    title={isSleeping ? 'Wake service' : 'Pause to save cost'}
+                    aria-label={isSleeping ? `Wake ${block.name}` : `Pause ${block.name}`}
                     className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
                       isSleeping
                         ? 'border-[#dcd2be] text-stone-500 hover:bg-[#f2ece0] dark:border-[#2c251f] dark:text-stone-400 dark:hover:bg-[#1a1613]'
@@ -657,10 +672,14 @@ export function CanvasBoard({
                       <Loader2 className="h-3 w-3 animate-spin" />
                       <span>
                         {block.deployStage === 1
-                          ? 'Creating AWS resource...'
+                          ? showTechDetails
+                            ? 'Creating AWS resource...'
+                            : 'Packing & starting...'
                           : block.deployStage === 2
-                            ? 'Securing HTTPS...'
-                            : 'Starting traffic...'}
+                            ? showTechDetails
+                              ? 'Securing HTTPS...'
+                              : 'Adding security padlock...'
+                            : 'Opening live link...'}
                       </span>
                     </span>
                     <span className="font-mono tabular-nums">{block.deployStage ?? 1}/3</span>
@@ -697,14 +716,14 @@ export function CanvasBoard({
               ) : isFileDrop ? (
                 <div className="mt-3 flex items-center gap-1.5 text-xs font-medium text-orange-700 dark:text-orange-400">
                   <Upload className="h-3.5 w-3.5" />
-                  <span>Drop files to upload to S3</span>
+                  <span>{showTechDetails ? 'Drop files to upload to S3' : 'Drop files to upload'}</span>
                 </div>
               ) : (
                 <p className="mt-3 truncate text-xs text-stone-500 dark:text-stone-400">
                   {block.kind === 'storage'
                     ? `${block.files?.length ?? 0} files · Drop files here`
                     : block.idleDays && block.status === 'Live'
-                      ? `Idle ${block.idleDays}d — click power to sleep`
+                      ? `Unused ${block.idleDays}d — click power to pause`
                       : block.subtitle}
                 </p>
               )}
@@ -752,9 +771,11 @@ export function CanvasBoard({
           const midY = (y1 + y2) / 2;
           const isSelected = selectedWireId === wire.id;
           const isTracing = activeTraceWireIds.includes(wire.id);
-          const wireLabel = xrayMode
-            ? getWireIamAction(wire.envKey, wire.iamAction)
-            : wire.envKey;
+          const wireLabel = showTechDetails
+            ? xrayMode
+              ? getWireIamAction(wire.envKey, wire.iamAction)
+              : wire.envKey
+            : getPlainWireLabel(wire.envKey);
 
           return (
             <button
@@ -766,7 +787,9 @@ export function CanvasBoard({
                 onSelectBlock(null);
                 onSelectWire(wire.id);
               }}
-              className={`pointer-events-auto absolute z-20 -translate-x-1/2 -translate-y-1/2 rounded-md border px-2 py-0.5 font-mono text-[10px] font-medium shadow-xs transition-colors whitespace-nowrap ${
+              className={`pointer-events-auto absolute z-20 -translate-x-1/2 -translate-y-1/2 rounded-md border px-2 py-0.5 text-[10px] font-medium shadow-xs transition-colors whitespace-nowrap ${
+                showTechDetails ? 'font-mono' : 'font-sans'
+              } ${
                 isTracing
                   ? 'border-emerald-600 bg-emerald-50 text-emerald-900 dark:border-emerald-500 dark:bg-emerald-950 dark:text-emerald-200'
                   : xrayMode

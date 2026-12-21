@@ -1,4 +1,19 @@
 import { AwsRegion } from '../types/canvas';
+import { auth } from './firebase';
+
+async function getFirebaseAuthHeaders(): Promise<Record<string, string> | null> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) return null;
+  try {
+    const token = await user.getIdToken();
+    return {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export interface ServerAwsStatus {
   mode: 'aws-live' | 'local-workspace';
@@ -231,10 +246,14 @@ export async function fetchServerLicenseStatus(): Promise<ServerLicenseStatus | 
 export async function activateServerLicenseKey(
   licenseKey: string
 ): Promise<{ ok: boolean; status?: ServerLicenseStatus; error?: string }> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) {
+    return { ok: false, error: 'Please sign in to your account before activating a license key.' };
+  }
   try {
     const res = await fetch('/api/license/activate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ licenseKey }),
     });
     const data = (await res.json()) as { status?: ServerLicenseStatus; error?: string };
@@ -243,24 +262,7 @@ export async function activateServerLicenseKey(
     }
     return { ok: true, status: data.status };
   } catch {
-    return { ok: false, error: 'Could not reach ClearCloud license server.' };
-  }
-}
-
-export async function deactivateServerLicenseKey(): Promise<{
-  ok: boolean;
-  status?: ServerLicenseStatus;
-  error?: string;
-}> {
-  try {
-    const res = await fetch('/api/license/deactivate', { method: 'POST' });
-    const data = (await res.json()) as { status?: ServerLicenseStatus; error?: string };
-    if (!res.ok) {
-      return { ok: false, error: data.error || 'Could not deactivate license.', status: data.status };
-    }
-    return { ok: true, status: data.status };
-  } catch {
-    return { ok: false, error: 'Could not reach ClearCloud license server.' };
+    return { ok: false, error: 'Could not reach MyClearCloud license server.' };
   }
 }
 
@@ -289,7 +291,7 @@ export async function fetchBillingStatus(): Promise<BillingStatus | null> {
 export async function createBillingCheckout(payload: {
   tier: 'pro' | 'team';
   billingCycle: 'monthly' | 'yearly';
-  customerEmail: string;
+  customerEmail?: string;
   customerName?: string;
 }): Promise<{
   ok: boolean;
@@ -298,10 +300,17 @@ export async function createBillingCheckout(payload: {
   error?: string;
   checkoutUnavailable?: boolean;
 }> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) {
+    return {
+      ok: false,
+      error: 'Please sign in to your account before purchasing a plan.',
+    };
+  }
   try {
     const res = await fetch('/api/billing/checkout', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
     });
     const data = (await res.json()) as {
@@ -323,7 +332,7 @@ export async function createBillingCheckout(payload: {
       sessionId: data.sessionId,
     };
   } catch {
-    return { ok: false, error: 'Could not reach ClearCloud billing server.' };
+    return { ok: false, error: 'Could not reach MyClearCloud billing server.' };
   }
 }
 
@@ -339,10 +348,17 @@ export async function verifyBillingCheckoutSession(payload: {
   license?: ServerLicenseStatus;
   error?: string;
 }> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) {
+    return {
+      ok: false,
+      error: 'Please sign in to verify your purchase.',
+    };
+  }
   try {
     const res = await fetch('/api/billing/verify-session', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
     });
     const data = (await res.json()) as {
@@ -368,22 +384,29 @@ export async function verifyBillingCheckoutSession(payload: {
       license: data.license,
     };
   } catch {
-    return { ok: false, error: 'Could not reach ClearCloud billing server to verify payment.' };
+    return { ok: false, error: 'Could not reach MyClearCloud billing server to verify payment.' };
   }
 }
 
-export async function restoreBillingPurchase(customerEmail: string): Promise<{
+export async function restoreBillingPurchase(): Promise<{
   ok: boolean;
   tier?: 'pro' | 'team';
   email?: string;
   license?: ServerLicenseStatus;
   error?: string;
 }> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) {
+    return {
+      ok: false,
+      error: 'Please sign in to your account to restore your purchase.',
+    };
+  }
   try {
     const res = await fetch('/api/billing/restore', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ customerEmail }),
+      headers,
+      body: JSON.stringify({}),
     });
     const data = (await res.json()) as {
       verified?: boolean;
@@ -396,7 +419,7 @@ export async function restoreBillingPurchase(customerEmail: string): Promise<{
       return {
         ok: false,
         license: data.license,
-        error: data.error || 'No completed payment found for that email.',
+        error: data.error || 'No completed payment found for your account.',
       };
     }
     return {
@@ -406,11 +429,15 @@ export async function restoreBillingPurchase(customerEmail: string): Promise<{
       license: data.license,
     };
   } catch {
-    return { ok: false, error: 'Could not reach ClearCloud billing server.' };
+    return { ok: false, error: 'Could not reach MyClearCloud billing server.' };
   }
 }
 
+export type AwsAccessMode = 'read-only' | 'deploy';
+
 export interface CloudFormationBundle {
+  accessMode: AwsAccessMode;
+  roleName: string;
   stackName: string;
   externalId: string;
   trustedAwsAccountId: string;
@@ -421,10 +448,11 @@ export interface CloudFormationBundle {
 
 export async function fetchCloudFormationTemplate(
   region: AwsRegion,
-  externalId?: string
+  externalId?: string,
+  accessMode: AwsAccessMode = 'read-only'
 ): Promise<CloudFormationBundle | null> {
   try {
-    const qs = new URLSearchParams({ region });
+    const qs = new URLSearchParams({ region, mode: accessMode });
     if (externalId) qs.set('externalId', externalId);
     const res = await fetch(`/api/aws/cloudformation/template?${qs.toString()}`);
     if (!res.ok) return null;
@@ -437,7 +465,8 @@ export async function fetchCloudFormationTemplate(
 export async function verifyAwsRoleArn(
   roleArn: string,
   externalId: string,
-  region: AwsRegion
+  region: AwsRegion,
+  acceptedLegalTerms = false
 ): Promise<{
   verified: boolean;
   mode?: 'sts-live' | 'format-validated';
@@ -448,7 +477,7 @@ export async function verifyAwsRoleArn(
     const res = await fetch('/api/aws/cloudformation/verify-role', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ roleArn, externalId, region }),
+      body: JSON.stringify({ roleArn, externalId, region, acceptedLegalTerms }),
     });
     const data = (await res.json()) as {
       verified?: boolean;
@@ -470,8 +499,144 @@ export async function verifyAwsRoleArn(
       message: data.message || 'IAM Role verified.',
     };
   } catch {
-    return { verified: false, message: 'Could not reach ClearCloud server.' };
+    return { verified: false, message: 'Could not reach MyClearCloud server.' };
   }
 }
+
+export async function inspectGitHubRepo(githubUrl: string): Promise<{
+  ok: boolean;
+  normalizedUrl?: string;
+  suggestedName?: string;
+  runtime?: 'node' | 'python' | 'static' | 'custom-dockerfile';
+  port?: number;
+  detectedStack?: string;
+  description?: string;
+  error?: string;
+}> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) {
+    return {
+      ok: false,
+      error: 'Sign in with Google to auto-detect GitHub links, or pick your app type below.',
+    };
+  }
+  try {
+    const res = await fetch('/api/containers/inspect-github', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ githubUrl }),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      normalizedUrl?: string;
+      suggestedName?: string;
+      runtime?: 'node' | 'python' | 'static' | 'custom-dockerfile';
+      port?: number;
+      detectedStack?: string;
+      description?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'Could not inspect this GitHub repository.' };
+    }
+    return {
+      ok: true,
+      normalizedUrl: data.normalizedUrl,
+      suggestedName: data.suggestedName,
+      runtime: data.runtime,
+      port: data.port,
+      detectedStack: data.detectedStack,
+      description: data.description,
+    };
+  } catch {
+    return { ok: false, error: 'Could not reach MyClearCloud server to inspect GitHub.' };
+  }
+}
+
+export async function deployAppBoxToServer(payload: {
+  name: string;
+  region: AwsRegion;
+  port: number;
+  sizeTier: 'starter' | 'growth' | 'scale';
+  exposePublicUrl: boolean;
+  envVars: { key: string; value: string }[];
+}): Promise<{
+  ok: boolean;
+  mode?: 'aws-live' | 'local-workspace';
+  deployed?: boolean;
+  serviceArn?: string;
+  serviceUrl?: string;
+  ecrRepoUri?: string;
+  message: string;
+}> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) {
+    return {
+      ok: false,
+      mode: 'local-workspace',
+      deployed: false,
+      message: 'Sign in with Google to launch live to AWS, or download your App Box Pack anytime.',
+    };
+  }
+  try {
+    const res = await fetch('/api/containers/deploy', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as {
+      mode?: 'aws-live' | 'local-workspace';
+      deployed?: boolean;
+      serviceArn?: string;
+      serviceUrl?: string;
+      ecrRepoUri?: string;
+      message?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        message: data.error || data.message || 'Could not deploy App Box right now.',
+      };
+    }
+    return {
+      ok: true,
+      mode: data.mode,
+      deployed: data.deployed,
+      serviceArn: data.serviceArn,
+      serviceUrl: data.serviceUrl,
+      ecrRepoUri: data.ecrRepoUri,
+      message: data.message || 'App Box launch triggered.',
+    };
+  } catch {
+    return { ok: false, message: 'Could not reach MyClearCloud server.' };
+  }
+}
+
+export async function toggleAppBoxPowerOnServer(payload: {
+  action: 'pause' | 'resume';
+  serviceArn: string;
+  region: AwsRegion;
+}): Promise<{ ok: boolean; message: string }> {
+  const headers = await getFirebaseAuthHeaders();
+  if (!headers) {
+    return { ok: false, message: 'Sign in with Google to control live AWS App Boxes.' };
+  }
+  try {
+    const res = await fetch('/api/containers/power', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+    return {
+      ok: Boolean(res.ok && data.ok),
+      message: data.message || data.error || 'Updated App Box power state.',
+    };
+  } catch {
+    return { ok: false, message: 'Could not reach MyClearCloud server.' };
+  }
+}
+
 
 

@@ -14,6 +14,7 @@ interface RequestTraceBarProps {
   running: boolean;
   hops: RequestTraceHop[];
   hintMessage: string | null;
+  showTechDetails: boolean;
   onScenarioChange: (next: RequestScenario) => void;
   onRun: () => void;
   onFixHop: (hop: RequestTraceHop) => void;
@@ -33,6 +34,7 @@ export function RequestTraceBar({
   running,
   hops,
   hintMessage,
+  showTechDetails,
   onScenarioChange,
   onRun,
   onFixHop,
@@ -52,7 +54,7 @@ export function RequestTraceBar({
               <button
                 key={item.id}
                 type="button"
-                title={item.route}
+                title={showTechDetails ? item.route : item.label}
                 onClick={() => onScenarioChange(item.id)}
                 className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                   active
@@ -74,7 +76,7 @@ export function RequestTraceBar({
             className="glow-orange-cta inline-flex h-9 items-center gap-1.5 rounded-xl bg-orange-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-orange-500 disabled:opacity-60 whitespace-nowrap dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
           >
             <Play className="h-3.5 w-3.5" />
-            <span>{running ? 'Tracing...' : 'Run Test'}</span>
+            <span>{running ? 'Testing...' : 'Run Test'}</span>
           </button>
           <button
             type="button"
@@ -95,7 +97,11 @@ export function RequestTraceBar({
               {idx > 0 && (
                 <ArrowRight className="h-3.5 w-3.5 shrink-0 text-stone-400" aria-hidden="true" />
               )}
-              <div className="flex items-center gap-1.5 rounded-lg border border-[#ede5d6] bg-[#f5efe3]/70 px-2 py-1 font-mono text-xs dark:border-[#221e1a] dark:bg-[#141210]">
+              <div
+                className={`flex items-center gap-1.5 rounded-lg border border-[#ede5d6] bg-[#f5efe3]/70 px-2 py-1 text-xs dark:border-[#221e1a] dark:bg-[#141210] ${
+                  showTechDetails ? 'font-mono' : 'font-sans'
+                }`}
+              >
                 {hop.status === 'ok' ? (
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                 ) : (
@@ -104,18 +110,32 @@ export function RequestTraceBar({
                 <span className="font-medium text-stone-900 dark:text-stone-100">
                   {hop.blockName}
                 </span>
-                <span
-                  className={`tabular-nums ${
-                    hop.status === 'ok'
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : 'text-red-600 dark:text-red-400'
-                  }`}
-                >
-                  {hop.code}
-                </span>
-                <span className="text-[11px] text-stone-400 tabular-nums">
-                  {hop.latencyMs}ms
-                </span>
+                {showTechDetails ? (
+                  <>
+                    <span
+                      className={`tabular-nums ${
+                        hop.status === 'ok'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-red-600 dark:text-red-400'
+                      }`}
+                    >
+                      {hop.code}
+                    </span>
+                    <span className="text-[11px] text-stone-400 tabular-nums">
+                      {hop.latencyMs}ms
+                    </span>
+                  </>
+                ) : (
+                  <span
+                    className={`text-[11px] font-medium ${
+                      hop.status === 'ok'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-red-600 dark:text-red-400'
+                    }`}
+                  >
+                    {hop.status === 'ok' ? 'Working' : 'Needs attention'}
+                  </span>
+                )}
               </div>
             </div>
           ))}
@@ -139,8 +159,12 @@ export function RequestTraceBar({
                 {failedHop.fixAction === 'wake'
                   ? 'Wake & Fix'
                   : failedHop.fixAction === 'guardrails'
-                    ? 'Enable Guardrails'
-                    : 'Enable S3 CORS'}
+                    ? showTechDetails
+                      ? 'Enable Guardrails'
+                      : 'Turn On Safety Filter'
+                    : showTechDetails
+                      ? 'Enable S3 CORS'
+                      : 'Allow Website Uploads'}
               </span>
             </button>
           )}

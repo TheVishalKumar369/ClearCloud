@@ -4,7 +4,11 @@ import { AssumeRoleCommand, STSClient } from '@aws-sdk/client-sts';
 const ROLE_ARN_REGEX = /^arn:aws:iam::[0-9]{12}:role\/[a-zA-Z0-9_+=,.@-]{1,64}$/;
 const EXTERNAL_ID_REGEX = /^[a-zA-Z0-9_-]{12,64}$/;
 
+export type AwsAccessMode = 'read-only' | 'deploy';
+
 export interface CloudFormationBundle {
+  accessMode: AwsAccessMode;
+  roleName: string;
   stackName: string;
   externalId: string;
   trustedAwsAccountId: string;
@@ -21,13 +25,18 @@ export function isValidExternalId(value: unknown): value is string {
   return typeof value === 'string' && EXTERNAL_ID_REGEX.test(value.trim());
 }
 
+export function isValidAccessMode(value: unknown): value is AwsAccessMode {
+  return value === 'read-only' || value === 'deploy';
+}
+
 export function generateExternalId(): string {
   return `cc-ext-${crypto.randomBytes(12).toString('hex')}`;
 }
 
 export function buildCloudFormationBundle(
   region: string,
-  providedExternalId?: string
+  providedExternalId?: string,
+  accessMode: AwsAccessMode = 'read-only'
 ): CloudFormationBundle {
   const externalId = isValidExternalId(providedExternalId)
     ? providedExternalId.trim()
@@ -35,48 +44,35 @@ export function buildCloudFormationBundle(
 
   const rawAccount = (process.env.CLEARCLOUD_TRUSTED_AWS_ACCOUNT_ID || '').trim();
   const trustedAwsAccountId = /^[0-9]{12}$/.test(rawAccount) ? rawAccount : '111122223333';
-  const stackName = 'ClearCloud-Scoped-Access';
 
-  const yamlTemplate = `AWSTemplateFormatVersion: '2010-09-09'
-Description: >
-  ClearCloud Least-Privilege Cross-Account IAM Role (no permanent access keys).
-  Grants scoped S3 inspection, Cost Explorer read-only, and Auto-Sleep controls.
+  const isReadOnly = accessMode === 'read-only';
+  const stackName = isReadOnly ? 'MyClearCloud-ReadOnly-Access' : 'MyClearCloud-Scoped-Deploy';
+  const roleName = isReadOnly ? 'MyClearCloudReadOnlyRole' : 'ClearCloudControlPlaneRole';
 
-Parameters:
-  ClearCloudAccountId:
-    Type: String
-    Default: '${trustedAwsAccountId}'
-    AllowedPattern: '^[0-9]{12}$'
-    Description: ClearCloud AWS Account ID authorized to assume this role.
-  ExternalId:
-    Type: String
-    Default: '${externalId}'
-    MinLength: 12
-    MaxLength: 64
-    Description: Unique ClearCloud External ID preventing confused-deputy access.
-
-Resources:
-  ClearCloudScopedRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: ClearCloudControlPlaneRole
-      MaxSessionDuration: 3600
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              AWS: !Sub 'arn:aws:iam::\${ClearCloudAccountId}:root'
-            Action: sts:AssumeRole
-            Condition:
-              StringEquals:
-                sts:ExternalId: !Ref ExternalId
-      Policies:
-        - PolicyName: ClearCloudScopedOperations
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Sid: ReadOnlyCostExplorer
+  const policyStatements = isReadOnly
+    ? `              - Sid: ReadOnlyCostExplorer
+                Effect: Allow
+                Action:
+                  - ce:GetCostAndUsage
+                  - ce:GetCostForecast
+                Resource: '*'
+              - Sid: ReadOnlyS3SafetyInspection
+                Effect: Allow
+                Action:
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketLocation
+                  - s3:GetBucketCors
+                  - s3:GetBucketPublicAccessBlock
+                  - s3:ListBucket
+                Resource: '*'
+              - Sid: ReadOnlyAppBoxInspection
+                Effect: Allow
+                Action:
+                  - ecr:DescribeRepositories
+                  - apprunner:ListServices
+                  - apprunner:DescribeService
+                Resource: '*'`
+    : `              - Sid: ReadOnlyCostExplorer
                 Effect: Allow
                 Action:
                   - ce:GetCostAndUsage
@@ -91,20 +87,68 @@ Resources:
                   - s3:GetBucketPublicAccessBlock
                   - s3:ListBucket
                 Resource: '*'
-              - Sid: AutoSleepIdleCompute
+              - Sid: AppBoxContainersAndAutoSleep
                 Effect: Allow
                 Action:
+                  - ecr:CreateRepository
+                  - ecr:DescribeRepositories
                   - apprunner:ListServices
+                  - apprunner:CreateService
+                  - apprunner:DescribeService
                   - apprunner:PauseService
                   - apprunner:ResumeService
                   - lambda:PutFunctionConcurrency
                   - lambda:DeleteFunctionConcurrency
-                Resource: '*'
+                Resource: '*'`;
+
+  const descriptionText = isReadOnly
+    ? 'MyClearCloud Strictly Read-Only Cross-Account IAM Role (zero permanent keys, zero write/delete access). Inspects AWS costs, S3 security posture, and App Runner status only.'
+    : 'MyClearCloud Scoped Deploy Cross-Account IAM Role (zero permanent keys). Grants read-only cost & S3 safety inspection, Docker App Box (ECR + App Runner) launch, and Auto-Sleep controls.';
+
+  const yamlTemplate = `AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ${descriptionText}
+
+Parameters:
+  MyClearCloudAccountId:
+    Type: String
+    Default: '${trustedAwsAccountId}'
+    AllowedPattern: '^[0-9]{12}$'
+    Description: MyClearCloud AWS Account ID authorized to assume this temporary role.
+  ExternalId:
+    Type: String
+    Default: '${externalId}'
+    MinLength: 12
+    MaxLength: 64
+    Description: Unique MyClearCloud External ID preventing confused-deputy access.
+
+Resources:
+  MyClearCloudScopedRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ${roleName}
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2010-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::\${MyClearCloudAccountId}:root'
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: ${isReadOnly ? 'MyClearCloudReadOnlyAudit' : 'MyClearCloudScopedOperations'}
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+${policyStatements}
 
 Outputs:
   ClearCloudRoleArn:
-    Description: Paste this Role ARN back into ClearCloud to finish connecting.
-    Value: !GetAtt ClearCloudScopedRole.Arn
+    Description: Paste this Role ARN back into MyClearCloud to finish connecting.
+    Value: !GetAtt MyClearCloudScopedRole.Arn
   ExternalIdUsed:
     Description: External ID bound to this role trust policy.
     Value: !Ref ExternalId
@@ -113,6 +157,8 @@ Outputs:
   const consoleLaunchUrl = `https://${encodeURIComponent(region)}.console.aws.amazon.com/cloudformation/home?region=${encodeURIComponent(region)}#/stacks/create/template`;
 
   return {
+    accessMode,
+    roleName,
     stackName,
     externalId,
     trustedAwsAccountId,
@@ -154,7 +200,7 @@ export async function verifyAwsCrossAccountRole(
     const assumed = await sts.send(
       new AssumeRoleCommand({
         RoleArn: roleArn,
-        RoleSessionName: 'ClearCloudVerifySession',
+        RoleSessionName: 'MyClearCloudVerifySession',
         ExternalId: externalId,
         DurationSeconds: 900,
       })

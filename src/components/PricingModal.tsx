@@ -1,15 +1,19 @@
 import { useEffect, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   Check,
-  CreditCard,
   ExternalLink,
   KeyRound,
+  Lock,
+  LogIn,
+  RefreshCw,
   ShieldCheck,
-  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import type { BillingStatus, ServerLicenseStatus } from '../lib/awsApi';
 import { AutoSleepPolicy, PlanTier } from '../types/canvas';
+import type { LegalTab } from './LegalModal';
 
 interface PricingModalProps {
   isOpen: boolean;
@@ -18,13 +22,15 @@ interface PricingModalProps {
   canvasIdleSavingsUsd: number;
   licenseStatus: ServerLicenseStatus | null;
   billingStatus: BillingStatus | null;
+  isSignedIn: boolean;
+  authBusy: boolean;
   userEmail?: string | null;
+  onGoogleSignIn: () => Promise<void>;
   onChangeAutoSleepPolicy: (policy: AutoSleepPolicy) => void;
   onOpenTerraformExport: () => void;
   onStartCheckout: (
     tier: 'pro' | 'team',
-    billingCycle: 'monthly' | 'yearly',
-    email: string
+    billingCycle: 'monthly' | 'yearly'
   ) => Promise<{
     ok: boolean;
     checkoutUrl?: string;
@@ -35,13 +41,13 @@ interface PricingModalProps {
   onVerifyCheckoutSession: (
     sessionId: string
   ) => Promise<{ ok: boolean; pending?: boolean; error?: string }>;
-  onRestorePurchase: (
-    email: string
-  ) => Promise<{ ok: boolean; error?: string }>;
+  onRestorePurchase: () => Promise<{ ok: boolean; error?: string }>;
   onActivateLicenseKey: (key: string) => Promise<{ ok: boolean; error?: string }>;
-  onDeactivateLicenseKey: () => Promise<{ ok: boolean; error?: string }>;
+  onOpenLegal?: (tab: LegalTab) => void;
   onClose: () => void;
 }
+
+type ModalView = 'plans' | 'checkout' | 'restore' | 'license';
 
 function isAllowedDodoCheckoutLink(rawUrl: string): boolean {
   try {
@@ -55,53 +61,110 @@ function isAllowedDodoCheckoutLink(rawUrl: string): boolean {
   }
 }
 
+const PLAN_PRICING = {
+  pro: {
+    name: 'Pro Automation',
+    shortName: 'Pro',
+    audience: 'For solo founders & startups',
+    summary: 'Automate idle cloud savings and export production-ready Terraform.',
+    monthlyUsd: 19,
+    yearlyMonthlyUsd: 15,
+    yearlyTotalUsd: 180,
+    yearlySavingsUsd: 48,
+    features: [
+      'Everything in Solo Free',
+      'Scheduled Auto-Sleep (7d / 14d idle)',
+      'Up to 5 AWS accounts (Dev, Stage, Prod)',
+      'Production Terraform (.tf) export',
+      'Daily Health Check & spend alerts',
+    ],
+    unlockHighlights: [
+      'Instant unlock of scheduled Auto-Sleep & multi-stage AWS accounts',
+      'Unlimited production Terraform (.tf) infrastructure exports',
+      'Cancel anytime in one click — fair-code guarantee',
+    ],
+  },
+  team: {
+    name: 'Team & Agency',
+    shortName: 'Team',
+    audience: 'For agencies & scaling teams',
+    summary: 'Shared cloud control plane with approval gates across client accounts.',
+    monthlyUsd: 49,
+    yearlyMonthlyUsd: 39,
+    yearlyTotalUsd: 468,
+    yearlySavingsUsd: 120,
+    features: [
+      'Everything in Pro Automation',
+      '5 team seats included per workspace',
+      'Unlimited client AWS accounts',
+      'Shared canvases & change approvals',
+      'Hard spend caps & compliance audit log',
+    ],
+    unlockHighlights: [
+      '5 workspace seats with shared architecture canvases',
+      'Unlimited client AWS account profiles & approval gates',
+      'Hard budget caps & enforced AI safety guardrails',
+    ],
+  },
+} as const;
+
 export function PricingModal({
   isOpen,
   planTier,
   autoSleepPolicy,
-  canvasIdleSavingsUsd,
   licenseStatus,
   billingStatus,
+  isSignedIn,
+  authBusy,
   userEmail,
+  onGoogleSignIn,
   onChangeAutoSleepPolicy,
   onOpenTerraformExport,
   onStartCheckout,
   onVerifyCheckoutSession,
   onRestorePurchase,
   onActivateLicenseKey,
-  onDeactivateLicenseKey,
+  onOpenLegal,
   onClose,
 }: PricingModalProps) {
+  const [view, setView] = useState<ModalView>('plans');
   const [annual, setAnnual] = useState(true);
-  const [idleStagingCount, setIdleStagingCount] = useState(3);
-  const [billingEmail, setBillingEmail] = useState(userEmail || '');
-  const [checkoutBusyTier, setCheckoutBusyTier] = useState<'pro' | 'team' | null>(null);
+  const [selectedTier, setSelectedTier] = useState<'pro' | 'team'>('pro');
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [checkoutSession, setCheckoutSession] = useState<{
     tier: 'pro' | 'team';
+    cycle: 'monthly' | 'yearly';
     url: string;
     sessionId?: string;
   } | null>(null);
   const [verifyingPayment, setVerifyingPayment] = useState(false);
-  const [checkoutNotice, setCheckoutNotice] = useState<{
+  const [notice, setNotice] = useState<{
     type: 'ok' | 'err' | 'info';
     message: string;
   } | null>(null);
   const [licenseInput, setLicenseInput] = useState('');
   const [licenseBusy, setLicenseBusy] = useState(false);
-  const [licenseFeedback, setLicenseFeedback] = useState<{
-    type: 'ok' | 'err';
-    message: string;
-  } | null>(null);
 
+  // Clear pending checkout session if user signs out
   useEffect(() => {
-    if (userEmail && !billingEmail) {
-      setBillingEmail(userEmail);
+    if (!isSignedIn) {
+      setCheckoutSession(null);
     }
-  }, [userEmail, billingEmail]);
+  }, [isSignedIn]);
 
-  // Automatically verify pending checkout session when user returns or completes payment in another tab
+  // Reset transient sub-views cleanly when modal re-opens
   useEffect(() => {
-    if (!isOpen || !checkoutSession?.sessionId) return;
+    if (isOpen) {
+      setNotice(null);
+      if (!checkoutSession) {
+        setView('plans');
+      }
+    }
+  }, [isOpen, checkoutSession]);
+
+  // Automatically verify pending checkout session while signed-in user completes payment in another tab
+  useEffect(() => {
+    if (!isOpen || !isSignedIn || !checkoutSession?.sessionId) return;
     let cancelled = false;
     const sessionId = checkoutSession.sessionId;
 
@@ -110,9 +173,10 @@ export function PricingModal({
       if (cancelled) return;
       if (res.ok) {
         setCheckoutSession(null);
-        setCheckoutNotice({
+        setView('plans');
+        setNotice({
           type: 'ok',
-          message: 'Payment confirmed — your upgraded plan is now active!',
+          message: 'Payment confirmed — your upgraded plan is now active.',
         });
       }
     };
@@ -139,7 +203,7 @@ export function PricingModal({
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [isOpen, checkoutSession?.sessionId, onVerifyCheckoutSession]);
+  }, [isOpen, isSignedIn, checkoutSession?.sessionId, onVerifyCheckoutSession]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -152,29 +216,43 @@ export function PricingModal({
 
   if (!isOpen) return null;
 
-  const isTierAvailable = (tier: 'pro' | 'team'): boolean => {
-    if (!billingStatus?.checkoutAvailable) return false;
-    const p = billingStatus.availableProducts;
-    if (tier === 'pro') return annual ? p.proYearly : p.proMonthly;
-    return annual ? p.teamYearly : p.teamMonthly;
+  const openCheckoutForTier = (tier: 'pro' | 'team') => {
+    setSelectedTier(tier);
+    setNotice(null);
+    if (
+      checkoutSession &&
+      (checkoutSession.tier !== tier || checkoutSession.cycle !== (annual ? 'yearly' : 'monthly'))
+    ) {
+      setCheckoutSession(null);
+    }
+    setView('checkout');
   };
 
-  const handleCheckoutClick = async (tier: 'pro' | 'team') => {
-    const emailToUse = billingEmail.trim() || userEmail?.trim() || '';
-    if (!emailToUse || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailToUse)) {
-      setCheckoutNotice({
+  const handleBillingCycleChange = (nextAnnual: boolean) => {
+    setAnnual(nextAnnual);
+    if (checkoutSession && checkoutSession.cycle !== (nextAnnual ? 'yearly' : 'monthly')) {
+      setCheckoutSession(null);
+      setNotice(null);
+    }
+  };
+
+  const handleCreateCheckout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSignedIn || !userEmail) {
+      setNotice({
         type: 'err',
-        message: 'Enter your billing email below to continue to secure checkout.',
+        message: 'Please sign in to your account before purchasing a plan.',
       });
       return;
     }
 
-    setCheckoutBusyTier(tier);
-    setCheckoutNotice(null);
+    const cycle: 'monthly' | 'yearly' = annual ? 'yearly' : 'monthly';
+    setCheckoutBusy(true);
+    setNotice(null);
     setCheckoutSession(null);
 
-    const res = await onStartCheckout(tier, annual ? 'yearly' : 'monthly', emailToUse);
-    setCheckoutBusyTier(null);
+    const res = await onStartCheckout(selectedTier, cycle);
+    setCheckoutBusy(false);
 
     if (res.ok && res.checkoutUrl && isAllowedDodoCheckoutLink(res.checkoutUrl)) {
       if (res.sessionId) {
@@ -184,175 +262,140 @@ export function PricingModal({
           // Ignore storage restrictions
         }
       }
-      setCheckoutSession({ tier, url: res.checkoutUrl, sessionId: res.sessionId });
-      setCheckoutNotice({
-        type: 'ok',
-        message: `Secure checkout ready for ${tier === 'pro' ? 'Pro Automation' : 'Team & Agency'}.`,
+      setCheckoutSession({
+        tier: selectedTier,
+        cycle,
+        url: res.checkoutUrl,
+        sessionId: res.sessionId,
       });
     } else if (res.checkoutUnavailable) {
-      setCheckoutNotice({
+      setNotice({
         type: 'info',
         message:
           res.error ||
-          'Online checkout is not live yet. Please check back shortly or activate a commercial license key.',
+          'Online checkout is currently unavailable. Please try again shortly or use a commercial license key.',
       });
     } else {
-      setCheckoutNotice({
+      setNotice({
         type: 'err',
         message: res.error || 'Could not start checkout right now. Please try again.',
       });
     }
   };
 
-  const handleManualVerifyPayment = async () => {
+  const handleVerifyActiveCheckout = async () => {
+    if (!isSignedIn) {
+      setNotice({
+        type: 'err',
+        message: 'Please sign in to verify your purchase.',
+      });
+      return;
+    }
     setVerifyingPayment(true);
-    setCheckoutNotice(null);
+    setNotice(null);
 
     if (checkoutSession?.sessionId) {
       const res = await onVerifyCheckoutSession(checkoutSession.sessionId);
       setVerifyingPayment(false);
       if (res.ok) {
         setCheckoutSession(null);
-        setCheckoutNotice({
+        setView('plans');
+        setNotice({
           type: 'ok',
-          message: 'Payment confirmed — your plan has been upgraded!',
+          message: 'Payment confirmed — your plan has been upgraded.',
         });
         return;
       }
       if (res.pending) {
-        setCheckoutNotice({
+        setNotice({
           type: 'info',
-          message: 'Still waiting for Dodo Payments confirmation. If you already paid, wait a few seconds and click again.',
+          message:
+            'Waiting for Dodo Payments confirmation. If you just paid, try again in a few seconds.',
         });
         return;
       }
     }
 
-    const emailToUse = billingEmail.trim() || userEmail?.trim() || '';
-    if (!emailToUse || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailToUse)) {
-      setVerifyingPayment(false);
-      setCheckoutNotice({
+    const restored = await onRestorePurchase();
+    setVerifyingPayment(false);
+    if (restored.ok) {
+      setCheckoutSession(null);
+      setView('plans');
+      setNotice({
+        type: 'ok',
+        message: 'Purchase verified — your upgraded plan is now active.',
+      });
+    } else {
+      setNotice({
         type: 'err',
-        message: 'Enter the billing email you used at checkout, then click Verify Purchase.',
+        message: restored.error || 'No completed payment was found for your account yet.',
+      });
+    }
+  };
+
+  const handleRestoreSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSignedIn) {
+      setNotice({
+        type: 'err',
+        message: 'Please sign in first so we can verify purchases linked to your account.',
       });
       return;
     }
 
-    const restored = await onRestorePurchase(emailToUse);
+    setVerifyingPayment(true);
+    setNotice(null);
+    const restored = await onRestorePurchase();
     setVerifyingPayment(false);
+
     if (restored.ok) {
-      setCheckoutSession(null);
-      setCheckoutNotice({
+      setView('plans');
+      setNotice({
         type: 'ok',
-        message: 'Purchase verified — your plan is now active!',
+        message: 'Purchase restored — your upgraded plan is now active.',
       });
     } else {
-      setCheckoutNotice({
+      setNotice({
         type: 'err',
-        message: restored.error || 'Could not find a completed payment for that email yet.',
+        message:
+          restored.error ||
+          'No active subscription or completed payment was found for your signed-in account.',
       });
     }
   };
 
-  const handleActivateSubmit = async (e: React.FormEvent) => {
+  const handleLicenseSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isSignedIn) {
+      setNotice({
+        type: 'err',
+        message: 'Please sign in to your account before activating a license key.',
+      });
+      return;
+    }
     if (!licenseInput.trim()) return;
     setLicenseBusy(true);
-    setLicenseFeedback(null);
+    setNotice(null);
     const res = await onActivateLicenseKey(licenseInput.trim());
     setLicenseBusy(false);
     if (res.ok) {
       setLicenseInput('');
-      setLicenseFeedback({
+      setView('plans');
+      setNotice({
         type: 'ok',
-        message: 'Commercial license key verified.',
+        message: 'Commercial license key verified and activated.',
       });
     } else {
-      setLicenseFeedback({
+      setNotice({
         type: 'err',
-        message: res.error || 'License verification failed.',
+        message: res.error || 'Invalid commercial license key.',
       });
     }
   };
 
-  const handleDeactivateClick = async () => {
-    setLicenseBusy(true);
-    setLicenseFeedback(null);
-    const res = await onDeactivateLicenseKey();
-    setLicenseBusy(false);
-    if (res.ok) {
-      setLicenseFeedback({
-        type: 'ok',
-        message: 'Reverted workspace to Solo Free.',
-      });
-    } else {
-      setLicenseFeedback({
-        type: 'err',
-        message: res.error || 'Could not deactivate license.',
-      });
-    }
-  };
-
-  const estimatedAutoSavings = Math.max(canvasIdleSavingsUsd, idleStagingCount * 7.4);
-  const proMonthlyPrice = annual ? 15 : 19;
-  const teamMonthlyPrice = annual ? 39 : 49;
-  const netSavingsWithPro = estimatedAutoSavings - proMonthlyPrice;
-
-  const tiers: {
-    id: PlanTier;
-    audience: string;
-    name: string;
-    price: string;
-    cadence: string;
-    summary: string;
-    limits: { label: string; value: string }[];
-  }[] = [
-    {
-      id: 'free',
-      audience: 'For solo builders & students',
-      name: 'Solo Free',
-      price: '$0',
-      cadence: 'forever · fair-code',
-      summary:
-        'Full visual & step-by-step cloud builder with zero paywalls for personal projects.',
-      limits: [
-        { label: 'Services', value: 'All 9 AWS & AI blocks' },
-        { label: 'Accounts', value: '1 personal + sandbox' },
-        { label: 'Export', value: 'Unlimited AWS CLI (.sh)' },
-        { label: 'Cost & Safety', value: 'Manual sleep & X-Ray' },
-      ],
-    },
-    {
-      id: 'pro',
-      audience: 'For freelancers & startups',
-      name: 'Pro Automation',
-      price: `$${proMonthlyPrice}`,
-      cadence: annual ? '/mo billed yearly (-20%)' : '/mo billed monthly',
-      summary:
-        'Pays for itself by auto-sleeping idle servers and exporting production Terraform.',
-      limits: [
-        { label: 'Auto-Sleep', value: 'Scheduled 7d / 14d idle' },
-        { label: 'Accounts', value: 'Up to 5 (Dev/Stage/Prod)' },
-        { label: 'IaC Export', value: 'Production Terraform (.tf)' },
-        { label: 'Monitoring', value: 'Daily X-Ray & budget checks' },
-      ],
-    },
-    {
-      id: 'team',
-      audience: 'For agencies & scaling teams',
-      name: 'Team & Agency',
-      price: `$${teamMonthlyPrice}`,
-      cadence: '/mo per workspace · 5 seats',
-      summary:
-        'Shared cloud control plane with approval gates across client and live accounts.',
-      limits: [
-        { label: 'Accounts', value: 'Unlimited client accounts' },
-        { label: 'Teamwork', value: 'Shared canvases + approvals' },
-        { label: 'Guardrails', value: 'Hard cap Slack/Discord alerts' },
-        { label: 'Compliance', value: 'Enforced AI guardrails & log' },
-      ],
-    },
-  ];
+  const selectedPlan = PLAN_PRICING[selectedTier];
+  const dueTodayUsd = annual ? selectedPlan.yearlyTotalUsd : selectedPlan.monthlyUsd;
+  const effectiveMonthlyUsd = annual ? selectedPlan.yearlyMonthlyUsd : selectedPlan.monthlyUsd;
 
   return (
     <div
@@ -364,437 +407,796 @@ export function PricingModal({
       }}
       className="fixed inset-x-0 top-14 bottom-0 z-50 flex items-center justify-center bg-black/60 p-3 backdrop-blur-sm sm:top-16 sm:p-6"
     >
-      <div className="flex max-h-full w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-[#e6decb] bg-[#fffdf8] shadow-2xl dark:border-[#2a221b] dark:bg-[#0d0c0b] dark:shadow-[0_24px_72px_-16px_rgba(249,115,22,0.3)]">
-        {/* Modal Header */}
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#e6decb] bg-[#fbf7ee]/90 px-5 py-4 sm:px-6 dark:border-[#221d18] dark:bg-[#110f0d]/95">
-          <div>
-            <h2
-              id="pricing-modal-title"
-              className="font-display text-lg font-bold tracking-tight text-stone-950 sm:text-xl dark:text-stone-50"
-            >
-              Plans &amp; Checkout
-            </h2>
-            <p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
-              Free to build. Upgrade anytime with global checkout via Dodo Payments.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-1 rounded-xl border border-[#e2d7c2] bg-[#f2ece0] p-1 dark:border-[#2a241e] dark:bg-[#171412]">
-              <button
-                type="button"
-                onClick={() => setAnnual(false)}
-                className={`h-8 rounded-lg px-3 text-xs font-medium transition-colors whitespace-nowrap ${
-                  !annual
-                    ? 'bg-[#fffdf8] text-stone-950 shadow-xs dark:bg-orange-500 dark:text-black'
-                    : 'text-stone-600 hover:text-stone-950 dark:text-stone-400 dark:hover:text-orange-300'
-                }`}
-              >
-                Monthly
-              </button>
-              <button
-                type="button"
-                onClick={() => setAnnual(true)}
-                className={`h-8 rounded-lg px-3 text-xs font-medium transition-colors whitespace-nowrap ${
-                  annual
-                    ? 'bg-[#fffdf8] text-stone-950 shadow-xs dark:bg-orange-500 dark:text-black'
-                    : 'text-stone-600 hover:text-stone-950 dark:text-stone-400 dark:hover:text-orange-300'
-                }`}
-              >
-                Yearly · -20%
-              </button>
+      <div className="flex max-h-full w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-[#e6decb] bg-[#fffdf8] shadow-2xl dark:border-[#2a221b] dark:bg-[#0d0c0b] dark:shadow-[0_24px_72px_-16px_rgba(249,115,22,0.28)]">
+        {/* Clean Minimal Modal Top Bar */}
+        <div className="flex items-center justify-between gap-4 border-b border-[#e6decb] px-5 py-3.5 sm:px-7 dark:border-[#221d18]">
+          {view === 'plans' ? (
+            <div className="flex items-center gap-2 text-xs font-medium text-stone-500 dark:text-stone-400">
+              <span className="font-display text-sm font-semibold text-stone-950 dark:text-stone-100">
+                Plans &amp; Billing
+              </span>
+              {billingStatus?.checkoutAvailable && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Dodo Payments</span>
+                </>
+              )}
+              {isSignedIn && userEmail && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="hidden font-mono text-stone-600 sm:inline dark:text-stone-300">
+                    {userEmail}
+                  </span>
+                </>
+              )}
             </div>
-
+          ) : (
             <button
               type="button"
-              onClick={onClose}
-              aria-label="Close pricing window"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-stone-500 transition-colors hover:bg-[#f2ece0] hover:text-stone-950 dark:text-stone-400 dark:hover:bg-[#1a1613] dark:hover:text-white"
+              onClick={() => {
+                setView('plans');
+                setNotice(null);
+              }}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-stone-600 transition-colors hover:text-stone-950 dark:text-stone-300 dark:hover:text-orange-400"
             >
-              <X className="h-4 w-4" />
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Back to plans</span>
             </button>
-          </div>
+          )}
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close pricing window"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-500 transition-colors hover:bg-[#f2ece0] hover:text-stone-950 dark:text-stone-400 dark:hover:bg-[#1a1613] dark:hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
 
-        {/* Scrollable Modal Body */}
-        <div className="studio-scroll flex-1 space-y-5 overflow-y-auto p-5 sm:p-6">
-          {/* 3-Column Pricing Tier Cards */}
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-            {tiers.map((tier) => {
-              const isActive = planTier === tier.id;
-              const isPaidTier = tier.id === 'pro' || tier.id === 'team';
-              const isCheckoutBusy = checkoutBusyTier === tier.id;
-              const available = isPaidTier ? isTierAvailable(tier.id as 'pro' | 'team') : true;
+        {/* Scrollable Body */}
+        <div className="studio-scroll flex-1 overflow-y-auto px-5 py-6 sm:px-8 sm:py-8">
+          {/* Global Status Notice */}
+          {notice && (
+            <div
+              className={`mb-6 flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-medium ${
+                notice.type === 'ok'
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-300'
+                  : notice.type === 'info'
+                    ? 'border-orange-500/35 bg-[#fbf7ee] text-stone-800 dark:border-orange-500/30 dark:bg-[#151210] dark:text-stone-200'
+                    : 'border-red-300 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/35 dark:text-red-300'
+              }`}
+            >
+              <span>{notice.message}</span>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                aria-label="Dismiss notice"
+                className="opacity-65 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
-              return (
-                <div
-                  key={tier.id}
-                  className={`flex flex-col justify-between rounded-2xl border p-5 transition-all ${
-                    isActive
-                      ? 'glow-orange-card border-orange-500 bg-[#fffdf8] dark:border-orange-500 dark:bg-[#12100e]'
-                      : tier.id === 'pro'
-                        ? 'border-orange-400/60 bg-[#fffdf8] dark:border-orange-500/45 dark:bg-[#110f0d]'
-                        : 'border-[#e6decb] bg-[#fffdf8] dark:border-[#24201c] dark:bg-[#100e0c]'
-                  }`}
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-xs font-medium text-stone-500 dark:text-stone-400">
-                        {tier.audience}
-                      </p>
-                      {isActive && (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                          <Check className="h-3.5 w-3.5" />
-                          Active
-                        </span>
+          {/* ==================== VIEW 1: CLASSIC SAAS PRICING ==================== */}
+          {view === 'plans' && (
+            <div className="space-y-8">
+              {/* Active Subscription Control Strip (shown only when Pro or Team is active) */}
+              {(planTier === 'pro' || planTier === 'team') && (
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-300/80 bg-emerald-50/70 px-4 py-3.5 dark:border-emerald-900/60 dark:bg-emerald-950/25">
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <ShieldCheck className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+                      <span className="font-semibold text-stone-950 dark:text-stone-50">
+                        {licenseStatus?.edition ??
+                          (planTier === 'team' ? 'Team & Agency' : 'Pro Automation')}
+                      </span>
+                      {licenseStatus?.licensee && (
+                        <>
+                          <span aria-hidden="true" className="text-stone-400">
+                            ·
+                          </span>
+                          <span className="font-mono text-stone-600 dark:text-stone-300">
+                            {licenseStatus.licensee}
+                          </span>
+                        </>
+                      )}
+                      {licenseStatus?.expiresAt && (
+                        <>
+                          <span aria-hidden="true" className="text-stone-400">
+                            ·
+                          </span>
+                          <span className="font-mono text-stone-600 tabular-nums dark:text-stone-400">
+                            Active through {new Date(licenseStatus.expiresAt).toLocaleDateString()}
+                          </span>
+                        </>
                       )}
                     </div>
-                    <div className="mt-1 flex items-baseline justify-between gap-2">
-                      <h3 className="font-display text-lg font-bold text-stone-950 dark:text-stone-50">
-                        {tier.name}
-                      </h3>
-                      <p className="font-mono text-2xl font-bold text-stone-950 tabular-nums dark:text-orange-400">
-                        {tier.price}
-                      </p>
-                    </div>
-                    <p className="text-right text-[11px] text-stone-500 dark:text-stone-400">
-                      {tier.cadence}
-                    </p>
-
-                    <p className="mt-3 text-xs leading-relaxed text-stone-600 dark:text-stone-300">
-                      {tier.summary}
-                    </p>
-
-                    <dl className="mt-4 divide-y divide-[#efe7d8] border-t border-[#efe7d8] text-xs dark:divide-[#201c18] dark:border-[#201c18]">
-                      {tier.limits.map((row) => (
-                        <div
-                          key={row.label}
-                          className="flex items-center justify-between gap-3 py-2"
-                        >
-                          <dt className="text-stone-500 dark:text-stone-400">{row.label}</dt>
-                          <dd className="text-right font-medium text-stone-800 dark:text-stone-200">
-                            {row.value}
-                          </dd>
-                        </div>
-                      ))}
-                    </dl>
                   </div>
 
-                  {isPaidTier ? (
-                    <div className="mt-5">
-                      {isActive ? (
-                        <div className="flex h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 text-xs font-semibold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
-                          <ShieldCheck className="h-4 w-4" />
-                          <span>Active Subscription</span>
-                        </div>
-                      ) : (
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex items-center gap-1 rounded-lg border border-[#dfd5c1] bg-[#fffdf8] p-0.5 dark:border-[#2a241e] dark:bg-[#12100e]">
+                      {(
+                        [
+                          { id: 'off', label: 'Manual' },
+                          { id: '7d', label: 'Sleep 7d' },
+                          { id: '14d', label: 'Sleep 14d' },
+                        ] as const
+                      ).map((opt) => (
                         <button
+                          key={opt.id}
                           type="button"
-                          disabled={isCheckoutBusy}
-                          onClick={() => handleCheckoutClick(tier.id as 'pro' | 'team')}
-                          className={`flex h-10 w-full items-center justify-center gap-1.5 rounded-xl text-xs font-semibold transition-colors disabled:opacity-50 ${
-                            tier.id === 'pro'
-                              ? 'glow-orange-cta bg-orange-600 text-white hover:bg-orange-500 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400'
-                              : 'border border-orange-500/50 bg-orange-500/10 text-orange-800 hover:bg-orange-500/20 dark:border-orange-500/45 dark:bg-orange-500/15 dark:text-orange-300 dark:hover:bg-orange-500/25'
+                          onClick={() => onChangeAutoSleepPolicy(opt.id)}
+                          className={`h-7 rounded-md px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                            autoSleepPolicy === opt.id
+                              ? 'bg-stone-900 text-[#fffdf8] dark:bg-orange-500 dark:text-black'
+                              : 'text-stone-600 hover:text-stone-950 dark:text-stone-400 dark:hover:text-stone-100'
                           }`}
                         >
-                          <CreditCard className="h-3.5 w-3.5" />
-                          <span>
-                            {isCheckoutBusy
-                              ? 'Starting Checkout...'
-                              : available
-                                ? `Subscribe (${annual ? 'Yearly' : 'Monthly'})`
-                                : `Upgrade to ${tier.name}`}
-                          </span>
+                          {opt.label}
                         </button>
-                      )}
+                      ))}
                     </div>
-                  ) : (
-                    <div
-                      className={`mt-5 flex h-10 w-full items-center justify-center gap-1.5 rounded-xl border text-xs font-medium ${
-                        isActive
-                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
-                          : 'border-[#e6decb] bg-[#f5efe3] text-stone-600 dark:border-[#24201c] dark:bg-[#151311] dark:text-stone-400'
-                      }`}
-                    >
-                      <Check className="h-3.5 w-3.5" />
-                      <span>{isActive ? 'Current Plan (Solo Free)' : 'Included in Your Plan'}</span>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
 
-          {/* Two-Column Bottom Row: Checkout & Savings | Commercial License Key */}
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            {/* Left Column: Billing Email + Checkout Session + Savings Estimator */}
-            <div className="space-y-4">
-              <div className="space-y-3 rounded-2xl border border-[#e6decb] bg-[#fbf7ee] p-4 dark:border-[#24201c] dark:bg-[#110f0d]">
-                <div>
-                  <p className="text-xs font-semibold text-stone-900 dark:text-stone-100">
-                    Secure Checkout via Dodo Payments
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-stone-500 dark:text-stone-400">
-                    Global cards &amp; local taxes handled automatically. Your plan activates right after payment.
-                  </p>
-                </div>
-
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor="clearcloud-billing-email"
-                      className="block text-[11px] font-medium text-stone-600 dark:text-stone-400"
-                    >
-                      Billing &amp; Receipt Email
-                    </label>
-                    {planTier === 'free' && (
-                      <button
-                        type="button"
-                        disabled={verifyingPayment}
-                        onClick={handleManualVerifyPayment}
-                        className="text-[11px] font-medium text-orange-700 transition-colors hover:underline disabled:opacity-50 dark:text-orange-400"
-                      >
-                        {verifyingPayment ? 'Checking...' : 'Already paid? Verify purchase'}
-                      </button>
-                    )}
-                  </div>
-                  <input
-                    id="clearcloud-billing-email"
-                    type="email"
-                    value={billingEmail}
-                    onChange={(e) => setBillingEmail(e.target.value)}
-                    placeholder="you@company.com"
-                    className="h-9 w-full rounded-xl border border-[#dfd5c1] bg-[#fffdf8] px-3 text-xs text-stone-900 placeholder:text-stone-400 focus:border-orange-500 focus:outline-none dark:border-[#2e261f] dark:bg-[#171412] dark:text-stone-100 dark:placeholder:text-stone-500"
-                  />
-                </div>
-
-                {checkoutSession && (
-                  <div className="space-y-2.5 rounded-xl border border-orange-500/45 bg-orange-500/10 p-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-stone-900 dark:text-stone-100">
-                          Checkout ready (
-                          {checkoutSession.tier === 'pro' ? 'Pro Automation' : 'Team & Agency'})
-                        </p>
-                        <p className="text-[11px] text-stone-600 dark:text-stone-300">
-                          Complete payment on Dodo Payments — this window detects your payment automatically.
-                        </p>
-                      </div>
-                      <a
-                        href={checkoutSession.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="glow-orange-cta inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-orange-600 px-3 text-xs font-semibold text-white hover:bg-orange-500 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
-                      >
-                        <span>Continue to Checkout</span>
-                        <ExternalLink className="h-3.5 w-3.5" />
-                      </a>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 border-t border-orange-500/20 pt-2 text-[11px]">
-                      <span className="text-stone-600 dark:text-stone-400">
-                        Waiting for payment confirmation...
-                      </span>
-                      <button
-                        type="button"
-                        disabled={verifyingPayment}
-                        onClick={handleManualVerifyPayment}
-                        className="font-semibold text-orange-700 hover:underline disabled:opacity-50 dark:text-orange-400"
-                      >
-                        {verifyingPayment ? 'Checking...' : "I've Paid — Check Now"}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {checkoutNotice && !checkoutSession && (
-                  <div
-                    className={`rounded-xl border px-3 py-2 text-[11px] leading-relaxed ${
-                      checkoutNotice.type === 'info'
-                        ? 'border-orange-500/35 bg-[#f5efe3] text-stone-700 dark:border-orange-500/30 dark:bg-[#171412] dark:text-stone-300'
-                        : checkoutNotice.type === 'err'
-                          ? 'border-red-300 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300'
-                          : 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-300'
-                    }`}
-                  >
-                    <p className="font-medium">{checkoutNotice.message}</p>
-                  </div>
-                )}
-              </div>
-
-              {/* Auto-Sleep Savings Estimator */}
-              <div className="rounded-2xl border border-[#e6decb] bg-[#f5efe3] p-4 dark:border-[#24201c] dark:bg-[#141210]">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 font-medium text-stone-800 dark:text-stone-200">
-                    <SlidersHorizontal className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
-                    <span>Idle preview/staging services</span>
-                  </span>
-                  <span className="font-mono font-semibold text-stone-900 tabular-nums dark:text-orange-300">
-                    {idleStagingCount} services
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={1}
-                  max={10}
-                  step={1}
-                  value={idleStagingCount}
-                  onChange={(e) => setIdleStagingCount(Number(e.target.value))}
-                  aria-label="Idle staging services count"
-                  className="mt-2.5 w-full accent-orange-600 dark:accent-orange-500"
-                />
-                <div className="mt-2.5 flex items-baseline justify-between gap-2 border-t border-[#e4dac5] pt-2.5 text-xs dark:border-[#26211c]">
-                  <span className="text-stone-600 dark:text-stone-400">
-                    Estimated AWS savings with Auto-Sleep
-                  </span>
-                  <span className="font-mono font-semibold text-emerald-700 tabular-nums dark:text-emerald-400">
-                    ${estimatedAutoSavings.toFixed(2)}/mo
-                    {netSavingsWithPro > 0 && (
-                      <span className="font-normal text-stone-500 dark:text-stone-400">
-                        {' '}
-                        (net +${netSavingsWithPro.toFixed(2)}/mo)
-                      </span>
-                    )}
-                  </span>
-                </div>
-
-                {(planTier === 'pro' || planTier === 'team') && (
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#e4dac5] pt-3 text-xs dark:border-[#26211c]">
-                    <select
-                      aria-label="Scheduled auto-sleep threshold"
-                      value={autoSleepPolicy}
-                      onChange={(e) =>
-                        onChangeAutoSleepPolicy(e.target.value as AutoSleepPolicy)
-                      }
-                      className="h-8 rounded-lg border border-[#dfd5c1] bg-[#fffdf8] px-2.5 text-xs text-stone-900 focus:border-orange-500 focus:outline-none dark:border-[#2e2720] dark:bg-[#0d0c0b] dark:text-stone-100"
-                    >
-                      <option value="off">Auto-Sleep: Off (Manual)</option>
-                      <option value="7d">Auto-Sleep: After 7d idle</option>
-                      <option value="14d">Auto-Sleep: After 14d idle</option>
-                    </select>
                     <button
                       type="button"
                       onClick={() => {
                         onClose();
                         onOpenTerraformExport();
                       }}
-                      className="font-medium text-orange-700 hover:underline dark:text-orange-400"
+                      className="text-xs font-semibold text-orange-700 hover:underline whitespace-nowrap dark:text-orange-400"
                     >
-                      Open main.tf Export →
+                      Export main.tf →
                     </button>
                   </div>
-                )}
-              </div>
-            </div>
+                </div>
+              )}
 
-            {/* Right Column: Commercial License Key */}
-            <div className="flex flex-col justify-between space-y-3 rounded-2xl border border-[#e6decb] bg-[#fbf7ee] p-4 dark:border-[#24201c] dark:bg-[#110f0d]">
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-2">
+              {/* Classic Centered Pricing Header + Billing Cycle Toggle */}
+              <div className="mx-auto max-w-2xl text-center">
+                <h2
+                  id="pricing-modal-title"
+                  className="font-display text-2xl font-bold tracking-tight text-balance text-stone-950 sm:text-3xl dark:text-stone-50"
+                >
+                  Simple, transparent pricing
+                </h2>
+                <p className="mt-2 text-sm text-stone-600 dark:text-stone-400">
+                  Start free on Solo. Sign in to upgrade anytime for scheduled cloud auto-sleep and production Terraform.
+                </p>
+
+                {/* Classic Segmented Billing Toggle */}
+                <div className="mt-5 inline-flex items-center rounded-xl border border-[#e2d7c2] bg-[#f5efe3] p-1 dark:border-[#2a241e] dark:bg-[#151210]">
+                  <button
+                    type="button"
+                    onClick={() => handleBillingCycleChange(false)}
+                    className={`h-9 rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      !annual
+                        ? 'bg-[#fffdf8] text-stone-950 shadow-xs dark:bg-orange-500 dark:text-black'
+                        : 'text-stone-600 hover:text-stone-950 dark:text-stone-400 dark:hover:text-stone-100'
+                    }`}
+                  >
+                    Monthly
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleBillingCycleChange(true)}
+                    className={`h-9 rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      annual
+                        ? 'bg-[#fffdf8] text-stone-950 shadow-xs dark:bg-orange-500 dark:text-black'
+                        : 'text-stone-600 hover:text-stone-950 dark:text-stone-400 dark:hover:text-stone-100'
+                    }`}
+                  >
+                    Yearly · Save 20%
+                  </button>
+                </div>
+              </div>
+
+              {/* 3-Column Classic SaaS Plan Grid */}
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+                {/* Solo Free */}
+                <div className="flex flex-col rounded-2xl border border-[#e6decb] bg-[#fffdf8] p-6 dark:border-[#24201c] dark:bg-[#100e0c]">
                   <div>
-                    <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-900 dark:text-stone-100">
-                      <KeyRound className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
-                      <span>Commercial License Key</span>
+                    <p className="text-xs font-medium text-stone-500 dark:text-stone-400">
+                      For solo builders &amp; students
                     </p>
-                    <p className="mt-0.5 text-[11px] text-stone-500 dark:text-stone-400">
-                      {licenseStatus?.edition ?? 'Solo Free · Fair-Code Community'}
+                    <h3 className="mt-1 font-display text-lg font-bold text-stone-950 dark:text-stone-50">
+                      Solo Free
+                    </h3>
+                    <div className="mt-4 flex items-baseline gap-1.5">
+                      <span className="font-mono text-4xl font-bold tracking-tight text-stone-950 tabular-nums dark:text-stone-50">
+                        $0
+                      </span>
+                      <span className="text-xs text-stone-500 dark:text-stone-400">/ forever</span>
+                    </div>
+                    <p className="mt-1.5 text-xs text-stone-500 dark:text-stone-400">
+                      Fair-code · No credit card required
+                    </p>
+                    <p className="mt-3 text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+                      Full visual &amp; step-by-step cloud builder for personal projects and learning.
                     </p>
                   </div>
-                  {licenseStatus?.licenseType === 'commercial-key' && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                      <span>Verified</span>
-                    </span>
-                  )}
+
+                  <div className="mt-6">
+                    <div
+                      className={`flex h-10 w-full items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold ${
+                        planTier === 'free'
+                          ? 'border-[#dfd5c1] bg-[#f5efe3] text-stone-700 dark:border-[#2a241e] dark:bg-[#171412] dark:text-stone-300'
+                          : 'border-[#e6decb] bg-transparent text-stone-500 dark:border-[#24201c] dark:text-stone-400'
+                      }`}
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      <span>{planTier === 'free' ? 'Current Plan' : 'Included in Your Plan'}</span>
+                    </div>
+                  </div>
+
+                  <ul className="mt-6 space-y-2.5 border-t border-[#efe7d8] pt-5 text-xs text-stone-700 dark:border-[#201c18] dark:text-stone-300">
+                    {[
+                      'All 9 AWS & AI visual blocks',
+                      'Personal Practice workspace',
+                      'Unlimited AWS CLI (.sh) export',
+                      'Manual sleep & Health Check',
+                    ].map((feat) => (
+                      <li key={feat} className="flex items-start gap-2.5">
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-stone-500 dark:text-stone-400" />
+                        <span>{feat}</span>
+                      </li>
+                    ))}
+                  </ul>
                 </div>
 
-                {licenseStatus?.licenseType === 'commercial-key' && (
-                  <dl className="divide-y divide-[#efe7d8] rounded-xl border border-[#e4dac5] bg-[#fffdf8] px-3 py-1.5 text-[11px] dark:divide-[#24201c] dark:border-[#26211c] dark:bg-[#161311]">
-                    <div className="flex items-center justify-between py-1">
-                      <dt className="text-stone-500 dark:text-stone-400">Account</dt>
-                      <dd className="font-mono font-medium text-stone-800 dark:text-stone-200">
-                        {licenseStatus.licensee}
+                {/* Pro Automation (Featured) */}
+                <div className="glow-orange-card flex flex-col rounded-2xl border-2 border-orange-500 bg-[#fffdf8] p-6 dark:border-orange-500 dark:bg-[#12100e]">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-stone-500 dark:text-stone-400">
+                        {PLAN_PRICING.pro.audience}
+                      </span>
+                      <span className="font-semibold text-orange-700 dark:text-orange-400">
+                        Most popular
+                      </span>
+                    </div>
+                    <h3 className="mt-1 font-display text-lg font-bold text-stone-950 dark:text-stone-50">
+                      {PLAN_PRICING.pro.name}
+                    </h3>
+                    <div className="mt-4 flex items-baseline gap-1.5">
+                      <span className="font-mono text-4xl font-bold tracking-tight text-stone-950 tabular-nums dark:text-orange-400">
+                        ${annual ? PLAN_PRICING.pro.yearlyMonthlyUsd : PLAN_PRICING.pro.monthlyUsd}
+                      </span>
+                      <span className="text-xs text-stone-500 dark:text-stone-400">/ month</span>
+                    </div>
+                    <p className="mt-1.5 font-mono text-xs text-stone-500 tabular-nums dark:text-stone-400">
+                      {annual
+                        ? `Billed $${PLAN_PRICING.pro.yearlyTotalUsd}/yr — save $${PLAN_PRICING.pro.yearlySavingsUsd}`
+                        : `Billed $${PLAN_PRICING.pro.monthlyUsd} monthly`}
+                    </p>
+                    <p className="mt-3 text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+                      {PLAN_PRICING.pro.summary}
+                    </p>
+                  </div>
+
+                  <div className="mt-6">
+                    {planTier === 'pro' ? (
+                      <div className="flex h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 text-xs font-semibold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
+                        <Check className="h-4 w-4" />
+                        <span>Current Plan</span>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => openCheckoutForTier('pro')}
+                        className="glow-orange-cta flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 text-xs font-semibold text-white transition-colors hover:bg-orange-500 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
+                      >
+                        <span>
+                          {!isSignedIn
+                            ? 'Sign in to Get Pro'
+                            : planTier === 'team'
+                              ? 'Switch to Pro'
+                              : 'Get Pro'}
+                        </span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  <ul className="mt-6 space-y-2.5 border-t border-[#efe7d8] pt-5 text-xs text-stone-700 dark:border-[#241f1a] dark:text-stone-200">
+                    {PLAN_PRICING.pro.features.map((feat) => (
+                      <li key={feat} className="flex items-start gap-2.5">
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+                        <span>{feat}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+
+                {/* Team & Agency */}
+                <div className="flex flex-col rounded-2xl border border-[#e6decb] bg-[#fffdf8] p-6 dark:border-[#24201c] dark:bg-[#100e0c]">
+                  <div>
+                    <p className="text-xs font-medium text-stone-500 dark:text-stone-400">
+                      {PLAN_PRICING.team.audience}
+                    </p>
+                    <h3 className="mt-1 font-display text-lg font-bold text-stone-950 dark:text-stone-50">
+                      {PLAN_PRICING.team.name}
+                    </h3>
+                    <div className="mt-4 flex items-baseline gap-1.5">
+                      <span className="font-mono text-4xl font-bold tracking-tight text-stone-950 tabular-nums dark:text-stone-50">
+                        ${annual ? PLAN_PRICING.team.yearlyMonthlyUsd : PLAN_PRICING.team.monthlyUsd}
+                      </span>
+                      <span className="text-xs text-stone-500 dark:text-stone-400">/ month</span>
+                    </div>
+                    <p className="mt-1.5 font-mono text-xs text-stone-500 tabular-nums dark:text-stone-400">
+                      {annual
+                        ? `Billed $${PLAN_PRICING.team.yearlyTotalUsd}/yr — save $${PLAN_PRICING.team.yearlySavingsUsd}`
+                        : `Billed $${PLAN_PRICING.team.monthlyUsd} monthly`}
+                    </p>
+                    <p className="mt-3 text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+                      {PLAN_PRICING.team.summary}
+                    </p>
+                  </div>
+
+                  <div className="mt-6">
+                    {planTier === 'team' ? (
+                      <div className="flex h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 text-xs font-semibold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
+                        <Check className="h-4 w-4" />
+                        <span>Current Plan</span>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => openCheckoutForTier('team')}
+                        className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-stone-900 bg-stone-900 text-xs font-semibold text-[#fffdf8] transition-colors hover:bg-stone-800 dark:border-orange-500/50 dark:bg-orange-500/15 dark:text-orange-300 dark:hover:bg-orange-500/25"
+                      >
+                        <span>{!isSignedIn ? 'Sign in to Get Team' : 'Get Team'}</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  <ul className="mt-6 space-y-2.5 border-t border-[#efe7d8] pt-5 text-xs text-stone-700 dark:border-[#201c18] dark:text-stone-300">
+                    {PLAN_PRICING.team.features.map((feat) => (
+                      <li key={feat} className="flex items-start gap-2.5">
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+                        <span>{feat}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+
+              {/* Clean Footer Utility Strip (Zero Box Clutter) */}
+              <div className="flex flex-wrap items-center justify-between gap-4 border-t border-[#e6decb] pt-5 text-xs text-stone-500 dark:border-[#221d18] dark:text-stone-400">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-stone-400 dark:text-stone-500" />
+                  <span>Secure checkout by Dodo Payments</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Account required before purchase</span>
+                </div>
+
+                <div className="flex items-center gap-4">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNotice(null);
+                      setView('restore');
+                    }}
+                    className="font-medium text-stone-700 transition-colors hover:text-orange-700 hover:underline dark:text-stone-300 dark:hover:text-orange-400"
+                  >
+                    Already paid? Restore purchase
+                  </button>
+                  <span aria-hidden="true" className="text-stone-300 dark:text-stone-700">
+                    |
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNotice(null);
+                      setView('license');
+                    }}
+                    className="font-medium text-stone-700 transition-colors hover:text-orange-700 hover:underline dark:text-stone-300 dark:hover:text-orange-400"
+                  >
+                    Use license key
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ==================== VIEW 2: CLASSIC TWO-COLUMN SAAS CHECKOUT ==================== */}
+          {view === 'checkout' && (
+            <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
+              {/* Left Column: Classic Order Summary Receipt */}
+              <div className="space-y-6 rounded-2xl border border-[#e6decb] bg-[#fbf7ee] p-6 lg:col-span-5 dark:border-[#24201c] dark:bg-[#12100e]">
+                <div>
+                  <p className="text-xs font-medium text-stone-500 dark:text-stone-400">
+                    Order summary
+                  </p>
+                  <h3 className="mt-1 font-display text-xl font-bold text-stone-950 dark:text-stone-50">
+                    MyClearCloud {selectedPlan.name}
+                  </h3>
+                  <p className="mt-1 text-xs text-stone-600 dark:text-stone-400">
+                    {selectedPlan.summary}
+                  </p>
+                </div>
+
+                {/* Plan Tier Switcher Buttons */}
+                <div className="space-y-2">
+                  <p className="text-xs font-medium text-stone-600 dark:text-stone-400">Plan</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(['pro', 'team'] as const).map((tierOption) => (
+                      <button
+                        key={tierOption}
+                        type="button"
+                        onClick={() => {
+                          setSelectedTier(tierOption);
+                          setCheckoutSession(null);
+                          setNotice(null);
+                        }}
+                        className={`flex h-9 items-center justify-center rounded-xl border text-xs font-semibold transition-colors ${
+                          selectedTier === tierOption
+                            ? 'border-orange-500 bg-[#fffdf8] text-stone-950 dark:bg-orange-500/15 dark:text-orange-300'
+                            : 'border-[#dfd5c1] bg-transparent text-stone-600 hover:text-stone-950 dark:border-[#2a241e] dark:text-stone-400 dark:hover:text-stone-200'
+                        }`}
+                      >
+                        {PLAN_PRICING[tierOption].shortName} · $
+                        {annual
+                          ? PLAN_PRICING[tierOption].yearlyMonthlyUsd
+                          : PLAN_PRICING[tierOption].monthlyUsd}
+                        /mo
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Billing Cycle Switcher Buttons */}
+                <div className="space-y-2">
+                  <p className="text-xs font-medium text-stone-600 dark:text-stone-400">
+                    Billing cycle
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleBillingCycleChange(false)}
+                      className={`flex h-9 items-center justify-center rounded-xl border text-xs font-semibold transition-colors ${
+                        !annual
+                          ? 'border-orange-500 bg-[#fffdf8] text-stone-950 dark:bg-orange-500/15 dark:text-orange-300'
+                          : 'border-[#dfd5c1] bg-transparent text-stone-600 hover:text-stone-950 dark:border-[#2a241e] dark:text-stone-400 dark:hover:text-stone-200'
+                      }`}
+                    >
+                      Monthly
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleBillingCycleChange(true)}
+                      className={`flex h-9 items-center justify-center rounded-xl border text-xs font-semibold transition-colors ${
+                        annual
+                          ? 'border-orange-500 bg-[#fffdf8] text-stone-950 dark:bg-orange-500/15 dark:text-orange-300'
+                          : 'border-[#dfd5c1] bg-transparent text-stone-600 hover:text-stone-950 dark:border-[#2a241e] dark:text-stone-400 dark:hover:text-stone-200'
+                      }`}
+                    >
+                      Yearly · Save 20%
+                    </button>
+                  </div>
+                </div>
+
+                {/* Itemized Price Breakdown */}
+                <dl className="space-y-2.5 border-t border-[#e6decb] pt-4 text-xs dark:border-[#24201c]">
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-stone-600 dark:text-stone-400">
+                      {selectedPlan.name} ({annual ? '12 months' : '1 month'})
+                    </dt>
+                    <dd className="font-mono font-medium text-stone-900 tabular-nums dark:text-stone-100">
+                      $
+                      {annual
+                        ? (selectedPlan.monthlyUsd * 12).toFixed(2)
+                        : selectedPlan.monthlyUsd.toFixed(2)}
+                    </dd>
+                  </div>
+                  {annual && (
+                    <div className="flex items-center justify-between gap-2 text-emerald-700 dark:text-emerald-400">
+                      <dt>Annual discount (20%)</dt>
+                      <dd className="font-mono font-medium tabular-nums">
+                        -${selectedPlan.yearlySavingsUsd.toFixed(2)}
                       </dd>
                     </div>
-                    <div className="flex items-center justify-between py-1">
-                      <dt className="text-stone-500 dark:text-stone-400">Seats · Source</dt>
-                      <dd className="font-mono text-stone-800 tabular-nums dark:text-stone-200">
-                        {licenseStatus.seats} ·{' '}
-                        {licenseStatus.provider === 'dodo' ? 'Dodo Payments' : 'License Key'}
-                      </dd>
+                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-stone-600 dark:text-stone-400">Tax / VAT</dt>
+                    <dd className="text-stone-500 dark:text-stone-400">Calculated at payment</dd>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2 border-t border-[#e6decb] pt-3 dark:border-[#24201c]">
+                    <dt className="font-semibold text-stone-950 dark:text-stone-50">
+                      Total due today
+                    </dt>
+                    <dd className="text-right">
+                      <span className="font-mono text-xl font-bold text-stone-950 tabular-nums dark:text-orange-400">
+                        ${dueTodayUsd.toFixed(2)}
+                      </span>
+                      <span className="block font-mono text-[11px] text-stone-500 tabular-nums dark:text-stone-400">
+                        USD · ${effectiveMonthlyUsd}/mo {annual ? 'billed yearly' : 'billed monthly'}
+                      </span>
+                    </dd>
+                  </div>
+                </dl>
+
+                <ul className="space-y-2 border-t border-[#e6decb] pt-4 text-xs text-stone-600 dark:border-[#24201c] dark:text-stone-400">
+                  {selectedPlan.unlockHighlights.map((item) => (
+                    <li key={item} className="flex items-start gap-2">
+                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              {/* Right Column: Sign-In Gate OR Verified Account Payment */}
+              <div className="flex flex-col justify-between lg:col-span-7">
+                {!isSignedIn ? (
+                  <div className="space-y-6">
+                    <div>
+                      <h3
+                        id="pricing-modal-title"
+                        className="font-display text-xl font-bold text-stone-950 dark:text-stone-50"
+                      >
+                        Sign in or create an account
+                      </h3>
+                      <p className="mt-1.5 text-xs leading-relaxed text-stone-600 dark:text-stone-400">
+                        An account is required before purchasing a plan so your subscription, receipts, and saved cloud workspaces stay securely tied to you.
+                      </p>
                     </div>
-                    {licenseStatus.expiresAt && (
-                      <div className="flex items-center justify-between py-1">
-                        <dt className="text-stone-500 dark:text-stone-400">Valid Until</dt>
-                        <dd className="font-mono text-stone-800 tabular-nums dark:text-stone-200">
-                          {new Date(licenseStatus.expiresAt).toLocaleDateString()}
-                        </dd>
+
+                    <div className="space-y-4 rounded-2xl border border-[#e6decb] bg-[#fbf7ee] p-5 dark:border-[#24201c] dark:bg-[#12100e]">
+                      <div className="flex items-start gap-3">
+                        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-orange-600 dark:text-orange-400" />
+                        <p className="text-xs leading-relaxed text-stone-700 dark:text-stone-300">
+                          Sign in with Google in one click — you will return right here to complete checkout for{' '}
+                          <strong className="font-semibold text-stone-950 dark:text-stone-100">
+                            {selectedPlan.name} (${dueTodayUsd.toFixed(2)})
+                          </strong>
+                          .
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={authBusy}
+                        onClick={() => void onGoogleSignIn()}
+                        className="glow-orange-cta flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 text-sm font-semibold text-white transition-colors hover:bg-orange-500 disabled:opacity-55 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
+                      >
+                        <LogIn className="h-4 w-4" />
+                        <span>{authBusy ? 'Signing in...' : 'Continue with Google to Purchase'}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-6">
+                    <div>
+                      <h3
+                        id="pricing-modal-title"
+                        className="font-display text-xl font-bold text-stone-950 dark:text-stone-50"
+                      >
+                        Complete your subscription
+                      </h3>
+                      <p className="mt-1 text-xs text-stone-500 dark:text-stone-400">
+                        Your subscription and invoice will be linked to your verified account below.
+                      </p>
+                    </div>
+
+                    {!checkoutSession ? (
+                      <form onSubmit={handleCreateCheckout} className="space-y-5">
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="clearcloud-checkout-email"
+                            className="block text-xs font-medium text-stone-700 dark:text-stone-300"
+                          >
+                            Verified account email
+                          </label>
+                          <div className="flex h-11 w-full items-center justify-between gap-2 rounded-xl border border-[#dfd5c1] bg-[#f5efe3]/70 px-3.5 text-sm text-stone-950 dark:border-[#2e261f] dark:bg-[#141210] dark:text-stone-100">
+                            <span id="clearcloud-checkout-email" className="truncate font-mono text-xs sm:text-sm">
+                              {userEmail}
+                            </span>
+                            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                              <Check className="h-3.5 w-3.5" />
+                              <span>Signed in</span>
+                            </span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="submit"
+                          disabled={checkoutBusy}
+                          className="glow-orange-cta flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 text-sm font-semibold text-white transition-colors hover:bg-orange-500 disabled:opacity-55 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
+                        >
+                          <Lock className="h-4 w-4" />
+                          <span>
+                            {checkoutBusy
+                              ? 'Preparing secure payment...'
+                              : `Continue to Payment — $${dueTodayUsd.toFixed(2)}`}
+                          </span>
+                        </button>
+                      </form>
+                    ) : (
+                      <div className="space-y-5 rounded-2xl border border-orange-500/45 bg-[#fbf7ee] p-5 dark:border-orange-500/40 dark:bg-[#13110e]">
+                        <div className="space-y-1">
+                          <p className="text-sm font-semibold text-stone-950 dark:text-stone-50">
+                            Secure payment page is ready
+                          </p>
+                          <p className="text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+                            Click below to complete your ${dueTodayUsd.toFixed(2)} payment on Dodo Payments for{' '}
+                            <span className="font-mono">{userEmail}</span>. Keep this tab open — MyClearCloud unlocks{' '}
+                            {selectedPlan.name} automatically as soon as payment succeeds.
+                          </p>
+                        </div>
+
+                        <a
+                          href={checkoutSession.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="glow-orange-cta flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 text-sm font-semibold text-white transition-colors hover:bg-orange-500 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
+                        >
+                          <span>Pay ${dueTodayUsd.toFixed(2)} on Dodo Payments</span>
+                          <ExternalLink className="h-4 w-4" />
+                        </a>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e6decb] pt-4 text-xs dark:border-[#24201c]">
+                          <span className="inline-flex items-center gap-2 text-stone-600 dark:text-stone-400">
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin text-orange-600 dark:text-orange-400" />
+                            <span>Listening for payment confirmation...</span>
+                          </span>
+
+                          <button
+                            type="button"
+                            disabled={verifyingPayment}
+                            onClick={handleVerifyActiveCheckout}
+                            className="font-semibold text-orange-700 hover:underline disabled:opacity-50 dark:text-orange-400"
+                          >
+                            {verifyingPayment ? 'Checking...' : "I've paid — verify now"}
+                          </button>
+                        </div>
                       </div>
                     )}
-                  </dl>
+                  </div>
                 )}
 
-                <form onSubmit={handleActivateSubmit} className="space-y-2">
-                  <label
-                    htmlFor="clearcloud-license-key"
-                    className="block text-[11px] font-medium text-stone-600 dark:text-stone-400"
+                {/* Classic Payment Trust Footer */}
+                <div className="mt-8 space-y-2 border-t border-[#e6decb] pt-4 text-[11px] text-stone-500 dark:border-[#221d18] dark:text-stone-400">
+                  <p className="font-medium text-stone-700 dark:text-stone-300">
+                    Visa · Mastercard · American Express · Apple Pay · Google Pay
+                  </p>
+                  <p>
+                    Encrypted payment processing and global tax compliance handled by Dodo Payments.
+                    Your card details never touch MyClearCloud servers.
+                  </p>
+                  {onOpenLegal && (
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => onOpenLegal('privacy')}
+                        className="font-medium text-stone-600 underline-offset-2 hover:text-orange-700 hover:underline dark:text-stone-400 dark:hover:text-orange-300"
+                      >
+                        Privacy Policy
+                      </button>
+                      <span>·</span>
+                      <button
+                        type="button"
+                        onClick={() => onOpenLegal('terms')}
+                        className="font-medium text-stone-600 underline-offset-2 hover:text-orange-700 hover:underline dark:text-stone-400 dark:hover:text-orange-300"
+                      >
+                        Terms of Service
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ==================== VIEW 3: RESTORE EXISTING PURCHASE ==================== */}
+          {view === 'restore' && (
+            <div className="mx-auto max-w-md space-y-6 py-4">
+              <div>
+                <h3
+                  id="pricing-modal-title"
+                  className="font-display text-xl font-bold text-stone-950 dark:text-stone-50"
+                >
+                  Restore your purchase
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-stone-600 dark:text-stone-400">
+                  Already completed checkout on Dodo Payments? Sign in with the same account email and we will verify your active subscription immediately.
+                </p>
+              </div>
+
+              {!isSignedIn ? (
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={() => void onGoogleSignIn()}
+                  className="glow-orange-cta flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 text-xs font-semibold text-white transition-colors hover:bg-orange-500 disabled:opacity-55 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
+                >
+                  <LogIn className="h-4 w-4" />
+                  <span>{authBusy ? 'Signing in...' : 'Sign in with Google to Restore'}</span>
+                </button>
+              ) : (
+                <form onSubmit={handleRestoreSubmit} className="space-y-4">
+                  <div className="space-y-1.5">
+                    <p className="text-xs font-medium text-stone-700 dark:text-stone-300">
+                      Signed-in account
+                    </p>
+                    <div className="flex h-11 w-full items-center justify-between gap-2 rounded-xl border border-[#dfd5c1] bg-[#f5efe3]/70 px-3.5 text-xs text-stone-950 dark:border-[#2e261f] dark:bg-[#141210] dark:text-stone-100">
+                      <span className="truncate font-mono">{userEmail}</span>
+                      <Check className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={verifyingPayment}
+                    className="glow-orange-cta flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 text-xs font-semibold text-white transition-colors hover:bg-orange-500 disabled:opacity-55 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
                   >
-                    Already have an enterprise license key? Paste it below to unlock your workspace:
-                  </label>
-                  <div className="flex gap-2">
+                    <ShieldCheck className="h-4 w-4" />
+                    <span>{verifyingPayment ? 'Verifying purchase...' : 'Verify & Restore Plan'}</span>
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+
+          {/* ==================== VIEW 4: COMMERCIAL LICENSE KEY ==================== */}
+          {view === 'license' && (
+            <div className="mx-auto max-w-md space-y-6 py-4">
+              <div>
+                <h3
+                  id="pricing-modal-title"
+                  className="font-display text-xl font-bold text-stone-950 dark:text-stone-50"
+                >
+                  Activate a license key
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-stone-600 dark:text-stone-400">
+                  Have a signed enterprise or team license key? Sign in and paste it below to unlock your MyClearCloud workspace.
+                </p>
+              </div>
+
+              {!isSignedIn ? (
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={() => void onGoogleSignIn()}
+                  className="glow-orange-cta flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 text-xs font-semibold text-white transition-colors hover:bg-orange-500 disabled:opacity-55 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
+                >
+                  <LogIn className="h-4 w-4" />
+                  <span>{authBusy ? 'Signing in...' : 'Sign in with Google to Activate'}</span>
+                </button>
+              ) : (
+                <form onSubmit={handleLicenseSubmit} className="space-y-4">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="clearcloud-license-input"
+                      className="block text-xs font-medium text-stone-700 dark:text-stone-300"
+                    >
+                      License key
+                    </label>
                     <input
-                      id="clearcloud-license-key"
+                      id="clearcloud-license-input"
                       type="text"
+                      required
                       value={licenseInput}
                       onChange={(e) => setLicenseInput(e.target.value)}
                       placeholder="CC1.eyJ2IjoxLCJ0aWVyIjoicHJvIi4uLn0...."
-                      className="h-9 min-w-0 flex-1 rounded-xl border border-[#dfd5c1] bg-[#fffdf8] px-3 font-mono text-xs text-stone-900 placeholder:text-stone-400 focus:border-orange-500 focus:outline-none dark:border-[#2e261f] dark:bg-[#171412] dark:text-stone-100 dark:placeholder:text-stone-500"
+                      className="h-11 w-full rounded-xl border border-[#dfd5c1] bg-[#fffdf8] px-3.5 font-mono text-xs text-stone-950 placeholder:text-stone-400 focus:border-orange-500 focus:outline-none dark:border-[#2e261f] dark:bg-[#141210] dark:text-stone-100 dark:placeholder:text-stone-500"
                     />
-                    <button
-                      type="submit"
-                      disabled={licenseBusy || !licenseInput.trim()}
-                      className="glow-orange-cta inline-flex h-9 shrink-0 items-center rounded-xl bg-orange-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-orange-500 disabled:opacity-45 whitespace-nowrap dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
-                    >
-                      {licenseBusy ? 'Checking...' : 'Activate'}
-                    </button>
                   </div>
-                </form>
 
-                {licenseStatus?.licenseType === 'commercial-key' && !licenseStatus.envConfigured && (
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      disabled={licenseBusy}
-                      onClick={handleDeactivateClick}
-                      className="text-[11px] font-medium text-stone-500 hover:text-red-600 dark:text-stone-400 dark:hover:text-red-400"
-                    >
-                      Deactivate License
-                    </button>
-                  </div>
-                )}
-
-                {licenseFeedback && (
-                  <p
-                    className={`text-[11px] font-medium ${
-                      licenseFeedback.type === 'ok'
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-red-600 dark:text-red-400'
-                    }`}
+                  <button
+                    type="submit"
+                    disabled={licenseBusy || !licenseInput.trim()}
+                    className="glow-orange-cta flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 text-xs font-semibold text-white transition-colors hover:bg-orange-500 disabled:opacity-50 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
                   >
-                    {licenseFeedback.message}
-                  </p>
-                )}
-              </div>
-
-              <p className="border-t border-[#e6decb] pt-3 text-[11px] leading-relaxed text-stone-500 dark:border-[#201c18] dark:text-stone-400">
-                <strong className="font-medium text-stone-700 dark:text-stone-300">
-                  Fair-Code Sustainable Use License:
-                </strong>{' '}
-                Free for personal and internal projects. Pro and Team plans fund ongoing automation
-                and security updates.
-              </p>
+                    <KeyRound className="h-4 w-4" />
+                    <span>{licenseBusy ? 'Verifying key...' : 'Activate License Key'}</span>
+                  </button>
+                </form>
+              )}
             </div>
-          </div>
+          )}
         </div>
       </div>
     </div>

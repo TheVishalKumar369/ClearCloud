@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   CloudDownload,
+  Code2,
   Layers,
   ListChecks,
   Lock,
@@ -29,6 +30,7 @@ import { CanvasInspector } from './components/CanvasInspector';
 import { ClearCloudLogo } from './components/ClearCloudLogo';
 import { GuidedBlockModal } from './components/GuidedBlockModal';
 import { GuidedModeWorkspace, GuidedStepId } from './components/GuidedModeWorkspace';
+import { LegalModal, LegalTab } from './components/LegalModal';
 import { PricingModal } from './components/PricingModal';
 import { RequestTraceBar } from './components/RequestTraceBar';
 import {
@@ -65,19 +67,21 @@ import {
   createBillingCheckout,
   createServerPresignedUrl,
   createServerS3Bucket,
-  deactivateServerLicenseKey,
   deleteServerS3Object,
+  deployAppBoxToServer,
   fetchBillingStatus,
   fetchServerCosts,
   fetchServerS3Buckets,
   fetchServerStatus,
   readFileAsBase64,
   restoreBillingPurchase,
+  toggleAppBoxPowerOnServer,
   updateServerBudget,
   updateServerRegion,
   uploadServerS3File,
   verifyBillingCheckoutSession,
 } from './lib/awsApi';
+import { getEffectiveDockerConfig } from './data/dockerGenerator';
 import {
   CloudAwsConnectionRecord,
   auth,
@@ -105,6 +109,7 @@ import {
 const STUDIO_STORAGE_KEY = 'clearcloud_canvas_studio_v1';
 const THEME_STORAGE_KEY = 'clearcloud_theme_v1';
 const MODE_STORAGE_KEY = 'clearcloud_workspace_mode_v1';
+const TECH_DETAILS_STORAGE_KEY = 'clearcloud_tech_details_v1';
 
 interface HistorySnapshot {
   blocks: CanvasBlock[];
@@ -206,6 +211,31 @@ export default function App() {
   const [cliDrawerOpen, setCliDrawerOpen] = useState(false);
   const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
   const [pricingModalOpen, setPricingModalOpen] = useState(false);
+  const [legalModalOpen, setLegalModalOpen] = useState(() => {
+    try {
+      const path = window.location.pathname.toLowerCase();
+      const hash = window.location.hash.toLowerCase();
+      return (
+        path === '/privacy' ||
+        path === '/terms' ||
+        hash === '#privacy' ||
+        hash === '#terms'
+      );
+    } catch {
+      return false;
+    }
+  });
+  const [legalTab, setLegalTab] = useState<LegalTab>(() => {
+    try {
+      const path = window.location.pathname.toLowerCase();
+      const hash = window.location.hash.toLowerCase();
+      return path === '/terms' || hash === '#terms' ? 'terms' : 'privacy';
+    } catch {
+      return 'privacy';
+    }
+  });
+  const [legalOpenedFromAws, setLegalOpenedFromAws] = useState(false);
+  const [awsLegalAccepted, setAwsLegalAccepted] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [addModalKind, setAddModalKind] = useState<BlockKind | undefined>(undefined);
   const [pendingDropPos, setPendingDropPos] = useState<{ x: number; y: number } | null>(null);
@@ -252,6 +282,28 @@ export default function App() {
       return false;
     }
   });
+
+  const [showTechDetails, setShowTechDetails] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(TECH_DETAILS_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [deployingBlockId, setDeployingBlockId] = useState<string | null>(null);
+
+  const handleToggleTechDetails = useCallback(() => {
+    setShowTechDetails((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(TECH_DETAILS_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
 
   // Push snapshot for Undo/Redo
   const recordUndoSnapshot = useCallback((blocks: CanvasBlock[], wires: CanvasWire[]) => {
@@ -404,87 +456,66 @@ export default function App() {
           autoSleepPolicy: billing.license.planTier === 'free' ? 'off' : prev.autoSleepPolicy,
         }));
       }
+    };
+    initBridge();
+    return () => {
+      active = false;
+    };
+  }, []);
 
-      if (typeof window !== 'undefined') {
-        const params = new URLSearchParams(window.location.search);
-        const billingParam = params.get('billing');
-        const paymentId = params.get('payment_id') || undefined;
-        const subscriptionId = params.get('subscription_id') || undefined;
-        let sessionId = params.get('session_id') || undefined;
-        try {
-          if (!sessionId) {
-            sessionId = sessionStorage.getItem('clearcloud_pending_checkout_session') || undefined;
-          }
-        } catch {
-          // Ignore storage restrictions
+  // Verify Dodo Payments checkout redirect once Firebase Auth session is restored
+  useEffect(() => {
+    if (!authReady || typeof window === 'undefined') return;
+    let active = true;
+
+    const verifyDodoReturn = async () => {
+      const params = new URLSearchParams(window.location.search);
+      const billingParam = params.get('billing');
+      const paymentId = params.get('payment_id') || undefined;
+      const subscriptionId = params.get('subscription_id') || undefined;
+      let sessionId = params.get('session_id') || undefined;
+      try {
+        if (!sessionId) {
+          sessionId = sessionStorage.getItem('clearcloud_pending_checkout_session') || undefined;
         }
+      } catch {
+        // Ignore storage restrictions
+      }
 
-        const isDodoReturn =
-          billingParam === 'success' ||
-          billingParam === 'dodo_return' ||
-          Boolean(paymentId) ||
-          Boolean(subscriptionId);
+      const isDodoReturn =
+        billingParam === 'success' ||
+        billingParam === 'dodo_return' ||
+        Boolean(paymentId) ||
+        Boolean(subscriptionId);
 
-        if (isDodoReturn) {
-          setPricingModalOpen(true);
-          if (paymentId || subscriptionId || sessionId) {
-            const verified = await verifyBillingCheckoutSession({
-              sessionId,
-              paymentId,
-              subscriptionId,
-            });
-            if (!active) return;
-            if (verified.ok && verified.license) {
-              setLicenseStatus(verified.license);
-              setStudio((prev) => ({ ...prev, planTier: verified.license!.planTier }));
-              try {
-                sessionStorage.removeItem('clearcloud_pending_checkout_session');
-              } catch {
-                // Ignore storage restrictions
-              }
-              const refreshed = await fetchBillingStatus();
-              if (active && refreshed) setBillingStatus(refreshed);
-              setToast(`Payment verified — ${verified.license.edition} is now active!`);
-            } else {
-              setToast(
-                verified.error ||
-                  'Payment received — click Verify Purchase in Pricing if your plan does not unlock right away.'
-              );
-            }
-          } else {
-            setToast(
-              currentLic?.licenseType === 'commercial-key'
-                ? `Payment verified — ${currentLic.edition} is active!`
-                : 'Returned from checkout — click Verify Purchase to sync your subscription.'
-            );
-          }
-          for (const key of [
-            'billing',
-            'provider',
-            'session_id',
-            'payment_id',
-            'subscription_id',
-            'status',
-            'email',
-            'tier',
-          ]) {
-            params.delete(key);
-          }
-          const cleanSearch = params.toString();
-          const nextUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`;
-          window.history.replaceState({}, '', nextUrl);
-        } else if (billingParam === 'cancelled') {
-          setPricingModalOpen(true);
-          setToast('Checkout cancelled — no charge was made.');
-          params.delete('billing');
-          params.delete('provider');
-          const cleanSearch = params.toString();
-          const nextUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`;
-          window.history.replaceState({}, '', nextUrl);
-        } else if (sessionId && currentLic?.planTier === 'free') {
-          // Silently check if a previously opened checkout tab completed
-          const verified = await verifyBillingCheckoutSession({ sessionId });
-          if (active && verified.ok && verified.license) {
+      if (billingParam === 'cancelled') {
+        setPricingModalOpen(true);
+        setToast('Checkout cancelled — no charge was made.');
+        params.delete('billing');
+        params.delete('provider');
+        const cleanSearch = params.toString();
+        window.history.replaceState(
+          {},
+          '',
+          `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`
+        );
+        return;
+      }
+
+      if (isDodoReturn) {
+        setPricingModalOpen(true);
+        if (!firebaseUser || !firebaseUser.emailVerified) {
+          setToast('Sign in to your account to complete payment verification.');
+          return;
+        }
+        if (paymentId || subscriptionId || sessionId) {
+          const verified = await verifyBillingCheckoutSession({
+            sessionId,
+            paymentId,
+            subscriptionId,
+          });
+          if (!active) return;
+          if (verified.ok && verified.license) {
             setLicenseStatus(verified.license);
             setStudio((prev) => ({ ...prev, planTier: verified.license!.planTier }));
             try {
@@ -495,15 +526,53 @@ export default function App() {
             const refreshed = await fetchBillingStatus();
             if (active && refreshed) setBillingStatus(refreshed);
             setToast(`Payment verified — ${verified.license.edition} is now active!`);
+          } else {
+            setToast(
+              verified.error ||
+                'Payment received — open Restore Purchase in Pricing if your plan does not unlock right away.'
+            );
           }
+        }
+        for (const key of [
+          'billing',
+          'provider',
+          'session_id',
+          'payment_id',
+          'subscription_id',
+          'status',
+          'email',
+          'tier',
+        ]) {
+          params.delete(key);
+        }
+        const cleanSearch = params.toString();
+        window.history.replaceState(
+          {},
+          '',
+          `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`
+        );
+      } else if (sessionId && firebaseUser?.emailVerified && studio.planTier === 'free') {
+        const verified = await verifyBillingCheckoutSession({ sessionId });
+        if (active && verified.ok && verified.license) {
+          setLicenseStatus(verified.license);
+          setStudio((prev) => ({ ...prev, planTier: verified.license!.planTier }));
+          try {
+            sessionStorage.removeItem('clearcloud_pending_checkout_session');
+          } catch {
+            // Ignore storage restrictions
+          }
+          const refreshed = await fetchBillingStatus();
+          if (active && refreshed) setBillingStatus(refreshed);
+          setToast(`Payment verified — ${verified.license.edition} is now active!`);
         }
       }
     };
-    initBridge();
+
+    void verifyDodoReturn();
     return () => {
       active = false;
     };
-  }, []);
+  }, [authReady, firebaseUser, studio.planTier]);
 
   // Subscribe to Firebase Auth & hydrate Firestore cloud workspace + AWS role connections
   useEffect(() => {
@@ -871,16 +940,24 @@ export default function App() {
 
     recordUndoSnapshot(studio.blocks, studio.wires);
 
+    const isGitHubRepo = Boolean(
+      payload.repo && /github\.com\//i.test(payload.repo)
+    );
+
     const newBlock: CanvasBlock = {
       id,
       kind: payload.kind,
       name: payload.name,
       subtitle:
-        payload.kind === 'bedrock'
-          ? 'Claude 3.7 Sonnet · Serverless'
-          : payload.kind === 'cognito'
-            ? 'Email + Google OAuth JWT'
-            : meta.plainRole,
+        payload.kind === 'container'
+          ? isGitHubRepo
+            ? 'Custom App · From GitHub (Docker)'
+            : 'Website / Web App · Docker Box'
+          : payload.kind === 'bedrock'
+            ? 'Claude 3.7 Sonnet · Serverless'
+            : payload.kind === 'cognito'
+              ? 'Email + Google OAuth JWT'
+              : meta.plainRole,
       awsBacking: meta.awsBacking,
       region: studio.region,
       x: pos.x,
@@ -891,15 +968,17 @@ export default function App() {
       endpoint: buildEndpoint(payload.kind, payload.name, studio.region),
       repo: payload.repo,
       version:
-        payload.kind === 'bedrock'
-          ? '3.7 Sonnet'
-          : payload.kind === 'knowledgebase'
-            ? 'RAG v2'
-            : payload.kind === 'cognito'
-              ? 'OIDC'
-              : payload.kind === 'dynamodb'
-                ? 'On-Demand'
-                : 'v1.0',
+        payload.kind === 'container'
+          ? 'Box v1.0'
+          : payload.kind === 'bedrock'
+            ? '3.7 Sonnet'
+            : payload.kind === 'knowledgebase'
+              ? 'RAG v2'
+              : payload.kind === 'cognito'
+                ? 'OIDC'
+                : payload.kind === 'dynamodb'
+                  ? 'On-Demand'
+                  : 'v1.0',
       corsEnabled: payload.kind === 'storage' ? true : undefined,
       publicAccess: payload.kind === 'storage' ? false : undefined,
       aiModel: payload.kind === 'bedrock' ? BEDROCK_MODELS[0].id : undefined,
@@ -907,13 +986,33 @@ export default function App() {
       authProvider: payload.kind === 'cognito' ? 'Email + Google OAuth' : undefined,
       tableBillingMode: payload.kind === 'dynamodb' ? 'PAY_PER_REQUEST' : undefined,
       indexedDocs: payload.kind === 'knowledgebase' ? 0 : undefined,
-      envVars: payload.kind === 'api' ? [{ key: 'NODE_ENV', value: 'production' }] : [],
+      dockerConfig:
+        payload.kind === 'container'
+          ? {
+              blueprint: isGitHubRepo ? 'github' : 'web-app',
+              runtime: 'node',
+              sizeTier: 'starter',
+              port: 3000,
+              githubUrl: isGitHubRepo
+                ? `https://${payload.repo!.replace(/^https?:\/\//, '')}`
+                : undefined,
+              autoPause: true,
+              exposePublicUrl: true,
+            }
+          : undefined,
+      envVars:
+        payload.kind === 'api' || payload.kind === 'container'
+          ? [{ key: 'NODE_ENV', value: 'production' }]
+          : [],
       files: payload.kind === 'storage' ? [] : undefined,
       logs: [
         {
           id: `log-${Date.now()}-1`,
           time: timeNow(),
-          message: `Creating ${meta.awsBacking} in ${studio.region}...`,
+          message:
+            payload.kind === 'container'
+              ? `Packing Docker App Box in ${studio.region}...`
+              : `Creating ${meta.awsBacking} in ${studio.region}...`,
         },
       ],
     };
@@ -926,6 +1025,7 @@ export default function App() {
     const resolvedAutoWireId = (() => {
       if (payload.autoWireToId === '__none__') return undefined;
       if (payload.autoWireToId) return payload.autoWireToId;
+      const appBox = studio.blocks.find((b) => b.kind === 'container');
       const api = studio.blocks.find((b) => b.kind === 'api');
       const storage = studio.blocks.find((b) => b.kind === 'storage');
       const website = studio.blocks.find((b) => b.kind === 'website');
@@ -936,12 +1036,12 @@ export default function App() {
         payload.kind === 'bedrock' ||
         payload.kind === 'dynamodb'
       ) {
-        return api?.id ?? website?.id;
+        return appBox?.id ?? api?.id ?? website?.id;
       }
-      if (payload.kind === 'knowledgebase') return storage?.id ?? api?.id;
-      if (payload.kind === 'cognito') return website?.id ?? api?.id;
-      if (payload.kind === 'website') return api?.id;
-      return db?.id ?? api?.id ?? storage?.id;
+      if (payload.kind === 'knowledgebase') return storage?.id ?? appBox?.id ?? api?.id;
+      if (payload.kind === 'cognito') return website?.id ?? appBox?.id ?? api?.id;
+      if (payload.kind === 'website') return appBox?.id ?? api?.id;
+      return db?.id ?? storage?.id ?? api?.id;
     })();
 
     const shouldAutoTidy = !payload.pos && !pendingDropPos;
@@ -1152,11 +1252,83 @@ export default function App() {
       ],
     }));
 
+    if (target.kind === 'container' && target.dockerConfig?.awsServiceArn) {
+      void toggleAppBoxPowerOnServer({
+        action: nextStatus === 'Sleeping' ? 'pause' : 'resume',
+        serviceArn: target.dockerConfig.awsServiceArn,
+        region: target.region,
+      });
+    }
+
     setToast(
       nextStatus === 'Sleeping'
-        ? `${target.name} is sleeping (saved $${target.monthlyEstimate.toFixed(2)}/mo)`
+        ? `${target.name} is paused (saving $${target.monthlyEstimate.toFixed(2)}/mo)`
         : `${target.name} is awake and live`
     );
+  };
+
+  const handleDeployAppBox = async (blockId: string) => {
+    const target = studio.blocks.find((b) => b.id === blockId);
+    if (!target) return;
+    const cfg = getEffectiveDockerConfig(target);
+    setDeployingBlockId(blockId);
+
+    setStudio((prev) => ({
+      ...prev,
+      blocks: prev.blocks.map((b) =>
+        b.id === blockId ? { ...b, status: 'Deploying', deployStage: 1 } : b
+      ),
+    }));
+
+    window.setTimeout(() => {
+      setStudio((prev) => ({
+        ...prev,
+        blocks: prev.blocks.map((b) =>
+          b.id === blockId && b.status === 'Deploying' ? { ...b, deployStage: 2 } : b
+        ),
+      }));
+    }, 320);
+
+    const res = await deployAppBoxToServer({
+      name: target.name,
+      region: target.region,
+      port: cfg.port,
+      sizeTier: cfg.sizeTier,
+      exposePublicUrl: cfg.exposePublicUrl,
+      envVars: target.envVars.map((e) => ({ key: e.key, value: e.value })),
+    });
+
+    setDeployingBlockId(null);
+
+    setStudio((prev) => ({
+      ...prev,
+      blocks: prev.blocks.map((b) => {
+        if (b.id !== blockId) return b;
+        const currentCfg = getEffectiveDockerConfig(b);
+        return {
+          ...b,
+          status: 'Live',
+          deployStage: undefined,
+          endpoint: res.serviceUrl || b.endpoint,
+          dockerConfig: {
+            ...currentCfg,
+            awsServiceArn: res.serviceArn ?? currentCfg.awsServiceArn,
+            ecrRepoUri: res.ecrRepoUri ?? currentCfg.ecrRepoUri,
+            liveAwsDeployed: Boolean(res.ok && res.deployed && res.mode === 'aws-live'),
+          },
+          logs: [
+            ...b.logs,
+            {
+              id: `log-${Date.now()}-box`,
+              time: timeNow(),
+              message: res.message,
+            },
+          ],
+        };
+      }),
+    }));
+
+    setToast(res.message);
   };
 
   const handleRedeploy = (id: string) => {
@@ -1628,35 +1800,18 @@ export default function App() {
     return { ok: res.ok, error: res.error };
   };
 
-  const handleDeactivateLicenseKey = async () => {
-    const res = await deactivateServerLicenseKey();
-    if (res.status) {
-      setLicenseStatus(res.status);
-    }
-    if (res.ok) {
-      setStudio((prev) => ({
-        ...prev,
-        planTier: 'free',
-        autoSleepPolicy: 'off',
-        accountProfile: 'dev-sandbox',
-      }));
-      const refreshed = await fetchBillingStatus();
-      if (refreshed) setBillingStatus(refreshed);
-      setToast('Deactivated commercial license — running Solo Free edition');
-    }
-    return { ok: res.ok, error: res.error };
-  };
-
   const handleStartCheckout = async (
     tier: 'pro' | 'team',
-    billingCycle: 'monthly' | 'yearly',
-    customerEmail: string
+    billingCycle: 'monthly' | 'yearly'
   ) => {
+    if (!firebaseUser || !firebaseUser.emailVerified || !firebaseUser.email) {
+      return { ok: false, error: 'Please sign in to your account before purchasing a plan.' };
+    }
     return createBillingCheckout({
       tier,
       billingCycle,
-      customerEmail,
-      customerName: firebaseUser?.displayName || undefined,
+      customerEmail: firebaseUser.email,
+      customerName: firebaseUser.displayName || undefined,
     });
   };
 
@@ -1677,8 +1832,11 @@ export default function App() {
     return { ok: res.ok, pending: res.pending, error: res.error };
   };
 
-  const handleRestorePurchase = async (customerEmail: string) => {
-    const res = await restoreBillingPurchase(customerEmail);
+  const handleRestorePurchase = async () => {
+    if (!firebaseUser || !firebaseUser.emailVerified) {
+      return { ok: false, error: 'Please sign in to your account first.' };
+    }
+    const res = await restoreBillingPurchase();
     if (res.ok && res.license) {
       setLicenseStatus(res.license);
       setStudio((prev) => ({ ...prev, planTier: res.license!.planTier }));
@@ -1746,12 +1904,13 @@ export default function App() {
 
       const entry =
         studio.blocks.find((b) => b.kind === 'website') ??
+        studio.blocks.find((b) => b.kind === 'container') ??
         studio.blocks.find((b) => b.kind === 'api') ??
         studio.blocks[0];
 
       if (!entry) {
         setTraceRunning(false);
-        setTraceHint('Add a Website or API block to your canvas to run a live test request.');
+        setTraceHint('Add a Website, Docker App Box, or App Server to test your app.');
         return;
       }
 
@@ -1801,7 +1960,9 @@ export default function App() {
             status: 'error',
             code: 403,
             latencyMs: 16,
-            detail: `Browser upload blocked by missing CORS policy on ${current.block.name}.`,
+            detail: showTechDetails
+              ? `Browser upload blocked by missing CORS policy on ${current.block.name}.`
+              : `File uploads are currently blocked on ${current.block.name} — turn on Upload Access to allow them.`,
             fixAction: 'cors',
           });
           stoppedOnError = true;
@@ -1821,7 +1982,9 @@ export default function App() {
             status: 'warn',
             code: 206,
             latencyMs: 142,
-            detail: `${current.block.name} responded, but PII & Prompt Guardrails are disabled.`,
+            detail: showTechDetails
+              ? `${current.block.name} responded, but PII & Prompt Guardrails are disabled.`
+              : `${current.block.name} responded, but AI Safety Filter is turned off.`,
             fixAction: 'guardrails',
           });
           stoppedOnError = true;
@@ -1852,7 +2015,10 @@ export default function App() {
           detail: 'OK',
         });
 
-        if (scenarioToRun === 'health' && current.block.kind === 'api') {
+        if (
+          scenarioToRun === 'health' &&
+          (current.block.kind === 'api' || current.block.kind === 'container')
+        ) {
           break;
         }
 
@@ -1883,22 +2049,26 @@ export default function App() {
             setTraceRunning(false);
             if (!stoppedOnError && scenarioToRun === 'upload' && !sawStorage) {
               setTraceHint(
-                'No S3 Storage block is wired to your API yet — pull a wire to File Storage and run again.'
+                'No File Storage (S3) is connected yet — connect one to test file uploads.'
               );
             } else if (!stoppedOnError && scenarioToRun === 'ask-ai' && !sawAi) {
               setTraceHint(
-                'No Bedrock AI block wired on this canvas yet — drag Bedrock AI from the AI & Auth dock tab or load the AI RAG Copilot template!'
+                'No AI Assistant (Bedrock) is connected yet — add one or load an AI Docker template.'
               );
             } else if (!stoppedOnError) {
               const totalMs = plannedHops.reduce((s, h) => s + h.latencyMs, 0);
-              setTraceHint(`All ${plannedHops.length} hops succeeded in ${totalMs}ms.`);
+              setTraceHint(
+                showTechDetails
+                  ? `All ${plannedHops.length} hops succeeded in ${totalMs}ms.`
+                  : `All ${plannedHops.length} connected parts responded smoothly.`
+              );
             }
           }
         }, idx * 480 + 120);
         traceTimersRef.current.push(timer);
       });
     },
-    [studio.blocks, studio.wires, traceScenario]
+    [studio.blocks, studio.wires, traceScenario, showTechDetails]
   );
 
   const handleFixTraceHop = (hop: RequestTraceHop) => {
@@ -2100,7 +2270,7 @@ export default function App() {
             type="button"
             onClick={handleReturnToWorkspace}
             title="Go to working area"
-            aria-label="ClearCloud — Go to working area"
+            aria-label="MyClearCloud — Go to working area"
             className="flex cursor-pointer items-center rounded-lg py-1 transition-opacity hover:opacity-90 whitespace-nowrap shrink-0"
           >
             <ClearCloudLogo size="md" />
@@ -2131,8 +2301,8 @@ export default function App() {
             }`}
           >
             {securityStats.warnCount > 0
-              ? `Health Check (${securityStats.warnCount})`
-              : 'Health Check'}
+              ? `Safety Check (${securityStats.warnCount})`
+              : 'Safety Check'}
           </button>
 
           <button
@@ -2156,7 +2326,7 @@ export default function App() {
                 : ''
             }`}
           >
-            Code Export
+            {showTechDetails ? 'Docker & IaC' : 'Docker & Pack'}
           </button>
         </nav>
 
@@ -2246,8 +2416,10 @@ export default function App() {
               onClick={toggleCliDrawer}
               className="flex h-11 items-center justify-between rounded-lg px-3 text-left text-sm font-medium text-stone-800 hover:bg-[#f2ece0] dark:text-stone-100 dark:hover:bg-[#1a1613]"
             >
-              <span>Code Export</span>
-              <span className="font-mono text-xs text-stone-500 dark:text-stone-400">.sh / .tf</span>
+              <span>{showTechDetails ? 'Docker & IaC' : 'Docker & Pack'}</span>
+              <span className="font-mono text-xs text-stone-500 dark:text-stone-400">
+                Docker · .sh
+              </span>
             </button>
           </div>
 
@@ -2301,6 +2473,33 @@ export default function App() {
               {isDark ? <Sun className="h-4 w-4 text-orange-400" /> : <Moon className="h-4 w-4 text-orange-600" />}
               <span>{isDark ? 'Cream' : 'Obsidian'}</span>
             </button>
+            <div className="flex w-full items-center justify-center gap-3 pt-1 text-[11px] text-stone-500 dark:text-stone-400">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setLegalOpenedFromAws(false);
+                  setLegalTab('privacy');
+                  setLegalModalOpen(true);
+                }}
+                className="underline-offset-2 hover:text-stone-900 hover:underline dark:hover:text-orange-300"
+              >
+                Privacy Policy
+              </button>
+              <span>·</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setLegalOpenedFromAws(false);
+                  setLegalTab('terms');
+                  setLegalModalOpen(true);
+                }}
+                className="underline-offset-2 hover:text-stone-900 hover:underline dark:hover:text-orange-300"
+              >
+                Terms of Service
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -2358,13 +2557,25 @@ export default function App() {
             cloudConnections={cloudConnections}
             syncingAws={syncingAws}
             onSyncAws={() => void handleSyncAwsFromServer()}
-            onOpenAwsConnect={() => setAwsConnectOpen(true)}
+            onOpenAwsConnect={() => {
+              setAwsLegalAccepted(false);
+              setAwsConnectOpen(true);
+            }}
             onOpenCliDrawer={toggleCliDrawer}
             onOpenPricingDrawer={() => {
               setTemplatesModalOpen(false);
               setPricingModalOpen(true);
             }}
             onRequestSecurityConfirm={setSecurityConfirm}
+            showTechDetails={showTechDetails}
+            onToggleTechDetails={handleToggleTechDetails}
+            onDeployAppBox={handleDeployAppBox}
+            deployingBlockId={deployingBlockId}
+            onOpenLegal={(tab) => {
+              setLegalOpenedFromAws(false);
+              setLegalTab(tab);
+              setLegalModalOpen(true);
+            }}
             rightOffsetClass={rightPanelOffsetClass}
           />
         ) : (
@@ -2377,6 +2588,7 @@ export default function App() {
               selectedBlockId={selectedBlockId}
               selectedWireId={selectedWireId}
               xrayMode={xrayMode}
+              showTechDetails={showTechDetails}
               activeTraceBlockIds={activeTraceBlockIds}
               errorTraceBlockIds={errorTraceBlockIds}
               activeTraceWireIds={activeTraceWireIds}
@@ -2399,7 +2611,7 @@ export default function App() {
             <div
               className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between p-3 transition-[right] duration-200 sm:p-5 ${rightPanelOffsetClass}`}
             >
-              {/* Top Row: Compact Mode Switcher + Optional Unified Health Check Bar */}
+              {/* Top Row: Compact Mode Switcher + Plain English / Tech Details Toggle */}
               <div className="flex w-full flex-col gap-2">
                 <div className="flex w-full items-start justify-between gap-2">
                   <div
@@ -2424,6 +2636,23 @@ export default function App() {
                       <span>Simple Steps</span>
                     </button>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleTechDetails}
+                    aria-pressed={showTechDetails}
+                    title="Switch between Plain English and technical cloud details"
+                    className={`pointer-events-auto inline-flex h-10 shrink-0 items-center gap-1.5 rounded-2xl border px-3 text-xs font-medium shadow-sm backdrop-blur-xl transition-colors whitespace-nowrap ${
+                      showTechDetails
+                        ? 'border-orange-500/70 bg-orange-50/95 text-orange-800 dark:bg-orange-500/20 dark:text-orange-300'
+                        : 'border-[#e6decb] bg-[#fffdf8]/95 text-stone-600 hover:border-orange-500/50 hover:text-stone-950 dark:border-[#24201c] dark:bg-[#0d0c0b]/95 dark:text-stone-300 dark:hover:text-orange-300'
+                    }`}
+                  >
+                    <Code2 className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">
+                      {showTechDetails ? 'Tech Details: On' : 'Plain English'}
+                    </span>
+                  </button>
                 </div>
 
                 {/* Unified Health Check + Live Flow Test Overlay */}
@@ -2479,6 +2708,7 @@ export default function App() {
                     running={traceRunning}
                     hops={traceHops}
                     hintMessage={traceHint}
+                    showTechDetails={showTechDetails}
                     onScenarioChange={(next) => {
                       setTraceScenario(next);
                       runLiveRequest(next);
@@ -2573,6 +2803,31 @@ export default function App() {
                   >
                     {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
                   </button>
+
+                  <div className="mx-0.5 hidden h-4 w-px bg-[#e6decb] md:block dark:bg-[#24201c]" />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLegalOpenedFromAws(false);
+                      setLegalTab('privacy');
+                      setLegalModalOpen(true);
+                    }}
+                    className="hidden h-8 items-center rounded-xl px-2 text-[11px] font-medium text-stone-500 transition-colors hover:bg-[#f2ece0] hover:text-stone-900 md:inline-flex dark:text-stone-400 dark:hover:bg-[#1a1613] dark:hover:text-orange-300"
+                  >
+                    Privacy
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLegalOpenedFromAws(false);
+                      setLegalTab('terms');
+                      setLegalModalOpen(true);
+                    }}
+                    className="hidden h-8 items-center rounded-xl px-2 text-[11px] font-medium text-stone-500 transition-colors hover:bg-[#f2ece0] hover:text-stone-900 md:inline-flex dark:text-stone-400 dark:hover:bg-[#1a1613] dark:hover:text-orange-300"
+                  >
+                    Terms
+                  </button>
                 </div>
 
                 {/* Bottom-Right Quiet Spend & Manual Security Popover */}
@@ -2616,25 +2871,55 @@ export default function App() {
                         )}
                       </div>
 
-                      {/* Monthly Budget Cap */}
-                      <div className="mt-3.5 border-b border-[#e6decb] pb-3.5 dark:border-[#24201c]">
-                        <div className="flex items-center justify-between text-xs">
+                      {/* Monthly Budget Cap (Button Presets + Stepper — Zero Sliders) */}
+                      <div className="mt-3.5 space-y-2.5 border-b border-[#e6decb] pb-3.5 dark:border-[#24201c]">
+                        <div className="flex items-center justify-between gap-2 text-xs">
                           <span className="font-medium text-stone-700 dark:text-stone-300">
                             Monthly Budget Cap
                           </span>
-                          <span className="font-mono font-semibold text-stone-900 tabular-nums dark:text-orange-400">
-                            ${studio.monthlyBudgetCap}/mo
-                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              aria-label="Decrease monthly budget cap by $5"
+                              disabled={studio.monthlyBudgetCap <= 5}
+                              onClick={() => handleBudgetChange(Math.max(5, studio.monthlyBudgetCap - 5))}
+                              className="flex h-6 w-6 items-center justify-center rounded-md border border-[#dfd5c0] bg-[#f5efe3] font-mono text-xs font-semibold text-stone-800 transition-colors hover:border-orange-500/60 disabled:opacity-35 dark:border-[#2e261f] dark:bg-[#171412] dark:text-stone-200"
+                            >
+                              −
+                            </button>
+                            <span className="min-w-[4.25rem] text-center font-mono font-semibold text-stone-900 tabular-nums dark:text-orange-400">
+                              ${studio.monthlyBudgetCap}/mo
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="Increase monthly budget cap by $5"
+                              disabled={studio.monthlyBudgetCap >= 250}
+                              onClick={() => handleBudgetChange(Math.min(250, studio.monthlyBudgetCap + 5))}
+                              className="flex h-6 w-6 items-center justify-center rounded-md border border-[#dfd5c0] bg-[#f5efe3] font-mono text-xs font-semibold text-stone-800 transition-colors hover:border-orange-500/60 disabled:opacity-35 dark:border-[#2e261f] dark:bg-[#171412] dark:text-stone-200"
+                            >
+                              +
+                            </button>
+                          </div>
                         </div>
-                        <input
-                          type="range"
-                          min={5}
-                          max={150}
-                          step={5}
-                          value={studio.monthlyBudgetCap}
-                          onChange={(e) => handleBudgetChange(Number(e.target.value))}
-                          className="mt-2 w-full accent-orange-600 dark:accent-orange-500"
-                        />
+                        <div className="grid grid-cols-5 gap-1">
+                          {[10, 25, 50, 100, 150].map((preset) => {
+                            const active = studio.monthlyBudgetCap === preset;
+                            return (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() => handleBudgetChange(preset)}
+                                className={`flex h-7 items-center justify-center rounded-lg border font-mono text-[11px] font-medium tabular-nums transition-colors ${
+                                  active
+                                    ? 'border-orange-500 bg-orange-600 text-white dark:bg-orange-500 dark:text-black'
+                                    : 'border-[#dfd5c0] bg-[#f5efe3] text-stone-700 hover:border-orange-500/50 hover:text-stone-950 dark:border-[#2a241e] dark:bg-[#161311] dark:text-stone-300 dark:hover:text-orange-300'
+                                }`}
+                              >
+                                ${preset}
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
 
                       {/* Manual Security Section: Real AWS + Stage */}
@@ -2647,6 +2932,7 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             setBudgetPopoverOpen(false);
+                            setAwsLegalAccepted(false);
                             setAwsConnectOpen(true);
                           }}
                           className="flex h-9 w-full items-center justify-center gap-1.5 rounded-xl border border-orange-500/40 bg-orange-500/10 px-2.5 text-xs font-semibold text-orange-800 transition-colors hover:bg-orange-500/20 dark:border-orange-500/45 dark:bg-orange-500/12 dark:text-orange-300 dark:hover:bg-orange-500/22"
@@ -2807,6 +3093,14 @@ export default function App() {
           selectedWire={selectedWire}
           blocks={studio.blocks}
           wires={studio.wires}
+          showTechDetails={showTechDetails}
+          deployingBlockId={deployingBlockId}
+          onDeployAppBox={handleDeployAppBox}
+          onOpenExportDrawer={() => {
+            setSelectedBlockId(null);
+            setSelectedWireId(null);
+            setCliDrawerOpen(true);
+          }}
           onClose={() => {
             setSelectedBlockId(null);
             setSelectedWireId(null);
@@ -2833,6 +3127,7 @@ export default function App() {
           wires={studio.wires}
           region={studio.region}
           planTier={studio.planTier}
+          showTechDetails={showTechDetails}
           onOpenPricing={() => {
             setCliDrawerOpen(false);
             setTemplatesModalOpen(false);
@@ -2857,7 +3152,10 @@ export default function App() {
         canvasIdleSavingsUsd={canvasIdleSavingsUsd}
         licenseStatus={licenseStatus}
         billingStatus={billingStatus}
+        isSignedIn={Boolean(firebaseUser?.emailVerified)}
+        authBusy={authBusy}
         userEmail={firebaseUser?.email}
+        onGoogleSignIn={handleGoogleSignIn}
         onChangeAutoSleepPolicy={handleAutoSleepPolicyChange}
         onOpenTerraformExport={() => {
           setPricingModalOpen(false);
@@ -2869,7 +3167,11 @@ export default function App() {
         onVerifyCheckoutSession={handleVerifyCheckoutSession}
         onRestorePurchase={handleRestorePurchase}
         onActivateLicenseKey={handleActivateLicenseKey}
-        onDeactivateLicenseKey={handleDeactivateLicenseKey}
+        onOpenLegal={(tab) => {
+          setLegalOpenedFromAws(false);
+          setLegalTab(tab);
+          setLegalModalOpen(true);
+        }}
         onClose={() => setPricingModalOpen(false)}
       />
 
@@ -2885,8 +3187,38 @@ export default function App() {
           cloudConnections.find((c) => c.accountProfile === studio.accountProfile)?.externalId
         }
         isSignedIn={Boolean(firebaseUser?.emailVerified)}
+        showTechDetails={showTechDetails}
+        legalAccepted={awsLegalAccepted}
+        onLegalAcceptedChange={setAwsLegalAccepted}
+        onOpenLegal={(tab, fromAws) => {
+          setLegalOpenedFromAws(Boolean(fromAws));
+          setLegalTab(tab);
+          setLegalModalOpen(true);
+        }}
         onSaveConnection={handleSaveAwsConnection}
+        onOpenExportDrawer={() => {
+          setSelectedBlockId(null);
+          setSelectedWireId(null);
+          setCliDrawerOpen(true);
+        }}
         onClose={() => setAwsConnectOpen(false)}
+      />
+
+      {/* Privacy Policy & Terms of Service Page */}
+      <LegalModal
+        isOpen={legalModalOpen}
+        activeTab={legalTab}
+        onTabChange={setLegalTab}
+        showAcceptAction={legalOpenedFromAws}
+        onAcceptAndClose={() => {
+          setAwsLegalAccepted(true);
+          setLegalOpenedFromAws(false);
+          setLegalModalOpen(false);
+        }}
+        onClose={() => {
+          setLegalOpenedFromAws(false);
+          setLegalModalOpen(false);
+        }}
       />
 
       {/* Calm 3-Step Guided Block Launcher */}
@@ -2895,6 +3227,7 @@ export default function App() {
         region={studio.region}
         initialKind={addModalKind}
         existingBlocks={studio.blocks}
+        showTechDetails={showTechDetails}
         onClose={() => {
           setAddModalOpen(false);
           setAddModalKind(undefined);

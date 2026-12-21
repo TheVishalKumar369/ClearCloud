@@ -10,6 +10,18 @@ import {
 } from '@aws-sdk/client-s3';
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import { CostExplorerClient, GetCostAndUsageCommand } from '@aws-sdk/client-cost-explorer';
+import {
+  AppRunnerClient,
+  CreateServiceCommand,
+  ListServicesCommand,
+  PauseServiceCommand,
+  ResumeServiceCommand,
+} from '@aws-sdk/client-apprunner';
+import {
+  CreateRepositoryCommand,
+  DescribeRepositoriesCommand,
+  ECRClient,
+} from '@aws-sdk/client-ecr';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import type { AwsRegion, ConnectionStatus, S3Bucket, S3ObjectItem } from '../src/types.ts';
 import { guessContentType, isValidRegion } from './workspaceStore.ts';
@@ -178,6 +190,139 @@ export class AwsBridge {
     const client = new S3Client({ region });
     const cmd = new GetObjectCommand({ Bucket: bucket, Key: key });
     return getSignedUrl(client, cmd, { expiresIn: expiresInSeconds });
+  }
+
+  public async deployAppBoxToAws(params: {
+    slug: string;
+    region: AwsRegion;
+    port: number;
+    sizeTier: 'starter' | 'growth' | 'scale';
+    exposePublicUrl: boolean;
+    envVars: Record<string, string>;
+  }): Promise<{
+    mode: 'aws-live' | 'local-workspace';
+    deployed: boolean;
+    serviceArn?: string;
+    serviceUrl?: string;
+    ecrRepoUri?: string;
+    message: string;
+  }> {
+    if (!this.hasConfiguredEnvCredentials()) {
+      return {
+        mode: 'local-workspace',
+        deployed: false,
+        message:
+          'Running in Sandbox Preview — connect your cloud account or download the App Pack to launch directly onto AWS.',
+      };
+    }
+
+    const { slug, region, port, sizeTier, exposePublicUrl, envVars } = params;
+    const cpu = sizeTier === 'scale' ? '2048' : sizeTier === 'growth' ? '1024' : '512';
+    const memory = sizeTier === 'scale' ? '4096' : sizeTier === 'growth' ? '2048' : '1024';
+
+    try {
+      const ecr = new ECRClient({ region });
+      let ecrRepoUri: string | undefined;
+      try {
+        const desc = await ecr.send(new DescribeRepositoriesCommand({ repositoryNames: [slug] }));
+        ecrRepoUri = desc.repositories?.[0]?.repositoryUri;
+      } catch {
+        const created = await ecr.send(
+          new CreateRepositoryCommand({
+            repositoryName: slug,
+            imageScanningConfiguration: { scanOnPush: true },
+          })
+        );
+        ecrRepoUri = created.repository?.repositoryUri;
+      }
+
+      const appRunner = new AppRunnerClient({ region });
+      const existing = await appRunner.send(new ListServicesCommand({ MaxResults: 20 }));
+      const match = (existing.ServiceSummaryList || []).find((s) => s.ServiceName === slug);
+      if (match && match.ServiceArn) {
+        return {
+          mode: 'aws-live',
+          deployed: true,
+          serviceArn: match.ServiceArn,
+          serviceUrl: match.ServiceUrl ? `https://${match.ServiceUrl}` : undefined,
+          ecrRepoUri,
+          message: `Connected to live AWS App Box (${slug}) in ${region}.`,
+        };
+      }
+
+      const createdSvc = await appRunner.send(
+        new CreateServiceCommand({
+          ServiceName: slug,
+          InstanceConfiguration: { Cpu: cpu, Memory: memory },
+          NetworkConfiguration: {
+            IngressConfiguration: { IsPubliclyAccessible: exposePublicUrl },
+          },
+          SourceConfiguration: {
+            AutoDeploymentsEnabled: false,
+            ImageRepository: {
+              ImageIdentifier: 'public.ecr.aws/aws-containers/hello-app-runner:latest',
+              ImageRepositoryType: 'ECR_PUBLIC',
+              ImageConfiguration: {
+                Port: '8000',
+                RuntimeEnvironmentVariables: {
+                  ...envVars,
+                  APP_PORT: String(port),
+                },
+              },
+            },
+          },
+        })
+      );
+
+      const svc = createdSvc.Service;
+      return {
+        mode: 'aws-live',
+        deployed: true,
+        serviceArn: svc?.ServiceArn,
+        serviceUrl: svc?.ServiceUrl ? `https://${svc.ServiceUrl}` : undefined,
+        ecrRepoUri,
+        message: `Live AWS App Box created in ${region}. Push your custom code anytime with the downloadable App Pack.`,
+      };
+    } catch (err) {
+      return {
+        mode: 'aws-live',
+        deployed: false,
+        message:
+          err instanceof Error
+            ? `AWS launch paused: ${err.message}`
+            : 'Could not launch App Box to AWS right now.',
+      };
+    }
+  }
+
+  public async toggleAppBoxPowerOnAws(
+    action: 'pause' | 'resume',
+    serviceArn: string,
+    region: AwsRegion
+  ): Promise<{ ok: boolean; message: string }> {
+    if (!this.hasConfiguredEnvCredentials()) {
+      return { ok: true, message: `App Box ${action === 'pause' ? 'paused' : 'woken'} in Sandbox Preview.` };
+    }
+    if (!serviceArn.startsWith('arn:aws:apprunner:')) {
+      return { ok: false, message: 'Invalid AWS App Runner service ARN.' };
+    }
+    try {
+      const client = new AppRunnerClient({ region });
+      if (action === 'pause') {
+        await client.send(new PauseServiceCommand({ ServiceArn: serviceArn }));
+      } else {
+        await client.send(new ResumeServiceCommand({ ServiceArn: serviceArn }));
+      }
+      return {
+        ok: true,
+        message: `Live AWS App Box ${action === 'pause' ? 'paused to save cost' : 'woken up'}.`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Could not update AWS App Box power state.',
+      };
+    }
   }
 
   public async getLiveCostSummary(): Promise<{

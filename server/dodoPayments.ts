@@ -1,7 +1,7 @@
 import { Webhook } from 'standardwebhooks';
 import { LicenseManager } from './licenseManager.ts';
 
-export type DodoEnvironment = 'test_mode' | 'live_mode';
+export type DodoEnvironment = 'live_mode';
 export type BillingCycle = 'monthly' | 'yearly';
 
 export interface DodoBillingStatus {
@@ -37,11 +37,29 @@ interface DodoWebhookEvent {
   data?: {
     subscription_id?: string;
     payment_id?: string;
+    product_id?: string;
+    product_cart?: Array<{ product_id?: string; quantity?: number }>;
     customer?: {
       email?: string;
       name?: string;
     };
     metadata?: Record<string, string>;
+  };
+}
+
+interface DodoProductRecord {
+  product_id?: string;
+  id?: string;
+  name?: string;
+  description?: string;
+  is_recurring?: boolean;
+  archived?: boolean;
+  price?: {
+    type?: string;
+    currency?: string;
+    price?: number;
+    payment_frequency_count?: number;
+    payment_frequency_interval?: string;
   };
 }
 
@@ -57,12 +75,26 @@ function isAllowedDodoUrl(rawUrl: string): boolean {
   }
 }
 
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw.trim().replace(/^["']+|["']+$/g, '').trim();
+}
+
 function pickEnv(...keys: string[]): string {
   for (const key of keys) {
-    const val = (process.env[key] || '').trim();
+    const val = cleanEnvValue(process.env[key]);
     if (val) return val;
   }
   return '';
+}
+
+function collectEnvValues(...keys: string[]): string[] {
+  const seen = new Set<string>();
+  for (const key of keys) {
+    const val = cleanEnvValue(process.env[key]);
+    if (val) seen.add(val);
+  }
+  return Array.from(seen);
 }
 
 interface PendingCheckoutRecord {
@@ -94,78 +126,68 @@ interface DodoSubscriptionRecord {
   created_at?: string;
 }
 
+const LIVE_BASE_URL = 'https://live.dodopayments.com';
+
+const EXPECTED_CENTS: Record<'pro' | 'team', Record<BillingCycle, number>> = {
+  pro: { monthly: 1900, yearly: 18000 },
+  team: { monthly: 4900, yearly: 46800 },
+};
+
 export class DodoPaymentsService {
   private recentFulfillment: DodoBillingStatus['recentFulfillment'] = null;
   private readonly pendingSessions = new Map<string, PendingCheckoutRecord>();
+  private liveCatalogCache: { fetchedAt: number; items: DodoProductRecord[] } | null = null;
 
   private getEnvironment(): DodoEnvironment {
-    const raw = (process.env.DODO_PAYMENTS_ENVIRONMENT || process.env.DODO_ENVIRONMENT || '')
-      .trim()
-      .toLowerCase();
-    return raw === 'live_mode' || raw === 'live' ? 'live_mode' : 'test_mode';
+    return 'live_mode';
   }
 
   private getApiKey(): string {
-    if (this.getEnvironment() === 'live_mode') {
-      return pickEnv(
-        'DODO_PAYMENTS_LIVE_API_KEY',
-        'DODO_PAYMENTS_API_KEY_LIVE',
-        'DODO_LIVE_API_KEY',
-        'DODO_PAYMENTS_API_KEY'
-      );
-    }
     return pickEnv(
-      'DODO_PAYMENTS_TEST_API_KEY',
-      'DODO_PAYMENTS_API_KEY_TEST',
-      'DODO_TEST_API_KEY',
+      'DODO_PAYMENTS_LIVE_API_KEY',
+      'DODO_PAYMENTS_API_KEY_LIVE',
+      'DODO_LIVE_API_KEY',
       'DODO_PAYMENTS_API_KEY'
     );
   }
 
   private getWebhookSecret(): string {
-    if (this.getEnvironment() === 'live_mode') {
-      return pickEnv(
-        'DODO_PAYMENTS_LIVE_WEBHOOK_KEY',
-        'DODO_PAYMENTS_WEBHOOK_KEY_LIVE',
-        'DODO_LIVE_WEBHOOK_KEY',
-        'DODO_PAYMENTS_WEBHOOK_KEY'
-      );
-    }
     return pickEnv(
-      'DODO_PAYMENTS_TEST_WEBHOOK_KEY',
-      'DODO_PAYMENTS_WEBHOOK_KEY_TEST',
-      'DODO_TEST_WEBHOOK_KEY',
+      'DODO_PAYMENTS_LIVE_WEBHOOK_KEY',
+      'DODO_PAYMENTS_WEBHOOK_KEY_LIVE',
+      'DODO_LIVE_WEBHOOK_KEY',
       'DODO_PAYMENTS_WEBHOOK_KEY'
     );
   }
 
-  private getProductIds() {
-    const isLive = this.getEnvironment() === 'live_mode';
-    const resolvePlan = (plan: 'PRO_MONTHLY' | 'PRO_YEARLY' | 'TEAM_MONTHLY' | 'TEAM_YEARLY') =>
-      isLive
-        ? pickEnv(`DODO_LIVE_PRODUCT_${plan}`, `DODO_PRODUCT_${plan}_LIVE`, `DODO_PRODUCT_${plan}`)
-        : pickEnv(`DODO_TEST_PRODUCT_${plan}`, `DODO_PRODUCT_${plan}_TEST`, `DODO_PRODUCT_${plan}`);
+  private getCandidateProductIds(plan: 'PRO_MONTHLY' | 'PRO_YEARLY' | 'TEAM_MONTHLY' | 'TEAM_YEARLY'): string[] {
+    return collectEnvValues(
+      `DODO_LIVE_PRODUCT_${plan}`,
+      `DODO_PAYMENTS_LIVE_PRODUCT_${plan}`,
+      `DODO_PRODUCT_${plan}_LIVE`,
+      `DODO_PAYMENTS_PRODUCT_${plan}_LIVE`,
+      `DODO_${plan}_PRODUCT_ID`,
+      `DODO_PRODUCT_${plan}`,
+      `DODO_PAYMENTS_PRODUCT_${plan}`
+    );
+  }
 
+  private getProductIds() {
     return {
-      proMonthly: resolvePlan('PRO_MONTHLY'),
-      proYearly: resolvePlan('PRO_YEARLY'),
-      teamMonthly: resolvePlan('TEAM_MONTHLY'),
-      teamYearly: resolvePlan('TEAM_YEARLY'),
+      proMonthly: this.getCandidateProductIds('PRO_MONTHLY')[0] || '',
+      proYearly: this.getCandidateProductIds('PRO_YEARLY')[0] || '',
+      teamMonthly: this.getCandidateProductIds('TEAM_MONTHLY')[0] || '',
+      teamYearly: this.getCandidateProductIds('TEAM_YEARLY')[0] || '',
     };
   }
 
   private getBaseUrl(): string {
-    return this.getEnvironment() === 'live_mode'
-      ? 'https://live.dodopayments.com'
-      : 'https://test.dodopayments.com';
+    return LIVE_BASE_URL;
   }
 
-  private resolveProductId(tier: 'pro' | 'team', cycle: BillingCycle): string {
-    const products = this.getProductIds();
-    if (tier === 'pro') {
-      return cycle === 'yearly' ? products.proYearly : products.proMonthly;
-    }
-    return cycle === 'yearly' ? products.teamYearly : products.teamMonthly;
+  private getPlanKey(tier: 'pro' | 'team', cycle: BillingCycle): 'PRO_MONTHLY' | 'PRO_YEARLY' | 'TEAM_MONTHLY' | 'TEAM_YEARLY' {
+    if (tier === 'pro') return cycle === 'yearly' ? 'PRO_YEARLY' : 'PRO_MONTHLY';
+    return cycle === 'yearly' ? 'TEAM_YEARLY' : 'TEAM_MONTHLY';
   }
 
   private resolveTierFromProductId(
@@ -173,11 +195,119 @@ export class DodoPaymentsService {
   ): { tier: 'pro' | 'team'; billingCycle: BillingCycle } | null {
     if (!productId) return null;
     const clean = productId.trim();
-    const products = this.getProductIds();
-    if (clean && clean === products.proMonthly) return { tier: 'pro', billingCycle: 'monthly' };
-    if (clean && clean === products.proYearly) return { tier: 'pro', billingCycle: 'yearly' };
-    if (clean && clean === products.teamMonthly) return { tier: 'team', billingCycle: 'monthly' };
-    if (clean && clean === products.teamYearly) return { tier: 'team', billingCycle: 'yearly' };
+    if (!clean) return null;
+
+    if (this.getCandidateProductIds('PRO_MONTHLY').includes(clean)) {
+      return { tier: 'pro', billingCycle: 'monthly' };
+    }
+    if (this.getCandidateProductIds('PRO_YEARLY').includes(clean)) {
+      return { tier: 'pro', billingCycle: 'yearly' };
+    }
+    if (this.getCandidateProductIds('TEAM_MONTHLY').includes(clean)) {
+      return { tier: 'team', billingCycle: 'monthly' };
+    }
+    if (this.getCandidateProductIds('TEAM_YEARLY').includes(clean)) {
+      return { tier: 'team', billingCycle: 'yearly' };
+    }
+
+    // Check cached live catalog products if resolved dynamically
+    const cachedItem = this.liveCatalogCache?.items.find(
+      (item) => (item.product_id || item.id || '').trim() === clean
+    );
+    if (cachedItem) {
+      const classified = this.classifyLiveCatalogProduct(cachedItem);
+      if (classified) return classified;
+    }
+
+    return null;
+  }
+
+  private classifyLiveCatalogProduct(
+    item: DodoProductRecord
+  ): { tier: 'pro' | 'team'; billingCycle: BillingCycle } | null {
+    const name = (item.name || '').toLowerCase();
+    const desc = (item.description || '').toLowerCase();
+    const combined = `${name} ${desc}`;
+    const interval = (item.price?.payment_frequency_interval || '').toLowerCase();
+    const priceCents = typeof item.price?.price === 'number' ? item.price.price : -1;
+
+    let tier: 'pro' | 'team' | null = null;
+    if (/\bteam\b|\bagency\b/.test(combined)) tier = 'team';
+    else if (/\bpro\b/.test(combined)) tier = 'pro';
+
+    let billingCycle: BillingCycle | null = null;
+    if (interval.includes('year') || /\byear|annual\b/.test(combined)) {
+      billingCycle = 'yearly';
+    } else if (interval.includes('month') || /\bmonth/.test(combined)) {
+      billingCycle = 'monthly';
+    }
+
+    if (tier && billingCycle) {
+      return { tier, billingCycle };
+    }
+
+    // Exact ClearCloud price fallback (in USD cents)
+    if (priceCents === EXPECTED_CENTS.pro.monthly) return { tier: 'pro', billingCycle: 'monthly' };
+    if (priceCents === EXPECTED_CENTS.pro.yearly) return { tier: 'pro', billingCycle: 'yearly' };
+    if (priceCents === EXPECTED_CENTS.team.monthly) return { tier: 'team', billingCycle: 'monthly' };
+    if (priceCents === EXPECTED_CENTS.team.yearly) return { tier: 'team', billingCycle: 'yearly' };
+
+    return null;
+  }
+
+  private async fetchLiveCatalog(apiKey: string, forceRefresh = false): Promise<DodoProductRecord[]> {
+    const now = Date.now();
+    if (!forceRefresh && this.liveCatalogCache && now - this.liveCatalogCache.fetchedAt < 60_000) {
+      return this.liveCatalogCache.items;
+    }
+
+    const res = await this.fetchDodoJson<
+      { items?: DodoProductRecord[] } | DodoProductRecord[]
+    >(apiKey, '/products?page_size=50');
+
+    if (!res.ok) {
+      return this.liveCatalogCache?.items ?? [];
+    }
+
+    const items = Array.isArray(res.data)
+      ? res.data
+      : Array.isArray(res.data?.items)
+        ? res.data.items
+        : [];
+    const activeItems = items.filter((item) => !item.archived);
+    this.liveCatalogCache = { fetchedAt: now, items: activeItems };
+    return activeItems;
+  }
+
+  private async findMatchingLiveProductId(
+    apiKey: string,
+    tier: 'pro' | 'team',
+    cycle: BillingCycle,
+    forceRefresh = false
+  ): Promise<string | null> {
+    const catalog = await this.fetchLiveCatalog(apiKey, forceRefresh);
+    if (catalog.length === 0) return null;
+
+    const targetCents = EXPECTED_CENTS[tier][cycle];
+
+    // 1. Prefer exact match on both classified tier/cycle AND expected price
+    const exactMatch = catalog.find((item) => {
+      const classified = this.classifyLiveCatalogProduct(item);
+      return (
+        classified?.tier === tier &&
+        classified?.billingCycle === cycle &&
+        item.price?.price === targetCents
+      );
+    });
+    if (exactMatch) return (exactMatch.product_id || exactMatch.id || '').trim() || null;
+
+    // 2. Next prefer match on classified tier & billing cycle (handles custom pricing adjustments)
+    const semanticMatch = catalog.find((item) => {
+      const classified = this.classifyLiveCatalogProduct(item);
+      return classified?.tier === tier && classified?.billingCycle === cycle;
+    });
+    if (semanticMatch) return (semanticMatch.product_id || semanticMatch.id || '').trim() || null;
+
     return null;
   }
 
@@ -223,6 +353,54 @@ export class DodoPaymentsService {
     return { ok: response.ok, status: response.status, data };
   }
 
+  private async postCheckoutForProduct(
+    apiKey: string,
+    productId: string,
+    req: DodoCheckoutRequest
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    checkoutUrl?: string;
+    sessionId?: string;
+    message?: string;
+  }> {
+    const response = await fetch(`${this.getBaseUrl()}/checkouts`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        product_cart: [{ product_id: productId, quantity: 1 }],
+        customer: {
+          email: req.customerEmail,
+          ...(req.customerName ? { name: req.customerName } : {}),
+        },
+        metadata: {
+          app: 'clearcloud',
+          tier: req.tier,
+          billing_cycle: req.billingCycle,
+        },
+        return_url: req.returnUrl,
+      }),
+    });
+
+    const data = (await response.json().catch(() => ({}))) as {
+      checkout_url?: string;
+      session_id?: string;
+      message?: string;
+      error?: string;
+    };
+
+    return {
+      ok: response.ok && Boolean(data.checkout_url && data.session_id && isAllowedDodoUrl(data.checkout_url)),
+      status: response.status,
+      checkoutUrl: data.checkout_url,
+      sessionId: data.session_id,
+      message: data.message || data.error,
+    };
+  }
+
   private activateVerifiedPlan(
     tier: 'pro' | 'team',
     billingCycle: BillingCycle,
@@ -252,17 +430,17 @@ export class DodoPaymentsService {
   }
 
   getStatus(): DodoBillingStatus {
-    const products = this.getProductIds();
+    const configured = this.getApiKey().length > 0;
     return {
       provider: 'dodo_payments',
-      configured: this.getApiKey().length > 0,
+      configured,
       webhookConfigured: this.getWebhookSecret().length > 0,
       environment: this.getEnvironment(),
       availableProducts: {
-        proMonthly: products.proMonthly.length > 0,
-        proYearly: products.proYearly.length > 0,
-        teamMonthly: products.teamMonthly.length > 0,
-        teamYearly: products.teamYearly.length > 0,
+        proMonthly: configured,
+        proYearly: configured,
+        teamMonthly: configured,
+        teamYearly: configured,
       },
       recentFulfillment: this.recentFulfillment,
     };
@@ -284,76 +462,95 @@ export class DodoPaymentsService {
       };
     }
 
-    const productId = this.resolveProductId(req.tier, req.billingCycle);
-    if (!productId) {
-      return {
-        ok: false,
-        missingConfig: true,
-        error:
-          'This plan billing option is currently unavailable for online checkout. Please try another billing cycle or contact support.',
-      };
-    }
+    const planKey = this.getPlanKey(req.tier, req.billingCycle);
+    const candidates = this.getCandidateProductIds(planKey);
 
     try {
-      const response = await fetch(`${this.getBaseUrl()}/checkouts`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          product_cart: [{ product_id: productId, quantity: 1 }],
-          customer: {
-            email: req.customerEmail,
-            ...(req.customerName ? { name: req.customerName } : {}),
-          },
-          metadata: {
-            app: 'clearcloud',
+      let lastError = '';
+      let triedProductIds = new Set<string>();
+
+      // 1. Try each configured Live product ID candidate in priority order
+      for (const productId of candidates) {
+        if (triedProductIds.has(productId)) continue;
+        triedProductIds.add(productId);
+
+        const attempt = await this.postCheckoutForProduct(apiKey, productId, req);
+        if (attempt.ok && attempt.checkoutUrl && attempt.sessionId) {
+          this.prunePendingSessions();
+          this.pendingSessions.set(attempt.sessionId, {
             tier: req.tier,
-            billing_cycle: req.billingCycle,
-          },
-          return_url: req.returnUrl,
-        }),
-      });
+            billingCycle: req.billingCycle,
+            customerEmail: req.customerEmail,
+            createdAt: Date.now(),
+          });
+          return {
+            ok: true,
+            checkoutUrl: attempt.checkoutUrl,
+            sessionId: attempt.sessionId,
+            environment: this.getEnvironment(),
+          };
+        }
 
-      const data = (await response.json().catch(() => ({}))) as {
-        checkout_url?: string;
-        session_id?: string;
-        message?: string;
-        error?: string;
-      };
+        lastError = attempt.message || `Checkout could not be created (HTTP ${attempt.status}).`;
 
-      if (!response.ok || !data.checkout_url || !data.session_id || !isAllowedDodoUrl(data.checkout_url)) {
+        // If unauthorized (wrong API key), no need to retry other product IDs
+        if (attempt.status === 401 || attempt.status === 403) {
+          return {
+            ok: false,
+            error: 'Payment provider authentication failed. Please contact support.',
+          };
+        }
+      }
+
+      // 2. Fallback: look up the exact matching active product directly in Dodo Live catalog
+      const catalogProductId = await this.findMatchingLiveProductId(
+        apiKey,
+        req.tier,
+        req.billingCycle,
+        true
+      );
+      if (catalogProductId && !triedProductIds.has(catalogProductId)) {
+        const attempt = await this.postCheckoutForProduct(apiKey, catalogProductId, req);
+        if (attempt.ok && attempt.checkoutUrl && attempt.sessionId) {
+          this.prunePendingSessions();
+          this.pendingSessions.set(attempt.sessionId, {
+            tier: req.tier,
+            billingCycle: req.billingCycle,
+            customerEmail: req.customerEmail,
+            createdAt: Date.now(),
+          });
+          return {
+            ok: true,
+            checkoutUrl: attempt.checkoutUrl,
+            sessionId: attempt.sessionId,
+            environment: this.getEnvironment(),
+          };
+        }
+        lastError = attempt.message || lastError;
+      }
+
+      if (candidates.length === 0 && !catalogProductId) {
         return {
           ok: false,
+          missingConfig: true,
           error:
-            data.message ||
-            data.error ||
-            `Dodo Payments checkout failed (HTTP ${response.status}).`,
+            'This plan billing option is currently unavailable for online checkout. Please try another billing cycle or contact support.',
         };
       }
 
-      this.prunePendingSessions();
-      this.pendingSessions.set(data.session_id, {
-        tier: req.tier,
-        billingCycle: req.billingCycle,
-        customerEmail: req.customerEmail,
-        createdAt: Date.now(),
-      });
-
       return {
-        ok: true,
-        checkoutUrl: data.checkout_url,
-        sessionId: data.session_id,
-        environment: this.getEnvironment(),
+        ok: false,
+        error:
+          lastError ||
+          'Could not start Dodo Payments checkout for this plan right now. Please try again shortly.',
       };
     } catch (err) {
       return {
         ok: false,
         error:
           err instanceof Error
-            ? `Unable to reach Dodo Payments API: ${err.message}`
-            : 'Unable to reach Dodo Payments API.',
+            ? `Unable to reach Dodo Payments: ${err.message}`
+            : 'Unable to reach Dodo Payments.',
       };
     }
   }
@@ -367,7 +564,7 @@ export class DodoPaymentsService {
   > {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      return { ok: false, error: 'Dodo Payments is not configured on this server.' };
+      return { ok: false, error: 'Online checkout is not configured on this server.' };
     }
 
     const idPattern = /^[A-Za-z0-9_-]{6,120}$/;
@@ -376,6 +573,9 @@ export class DodoPaymentsService {
     const sessionId = input.sessionId?.trim() || '';
 
     try {
+      // Ensure live catalog cache is warm if needed for product-to-tier mapping
+      await this.fetchLiveCatalog(apiKey, false);
+
       // 1. Direct verification by subscription_id (returned in Dodo redirect URL for subscriptions)
       if (subscriptionId && idPattern.test(subscriptionId)) {
         const subRes = await this.fetchDodoJson<DodoSubscriptionRecord & { message?: string; error?: string }>(
@@ -495,7 +695,6 @@ export class DodoPaymentsService {
           };
         }
 
-        // Payment succeeded! Enrich with payment details if available, plus server pending record.
         let productId: string | undefined;
         let metadata = sessRes.data.metadata;
         let email = sessRes.data.customer_email || sessRes.data.customer?.email || '';
@@ -564,6 +763,8 @@ export class DodoPaymentsService {
     }
 
     try {
+      await this.fetchLiveCatalog(apiKey, false);
+
       // 1. Check active subscriptions matching this customer email
       const subsRes = await this.fetchDodoJson<
         { items?: DodoSubscriptionRecord[] } | DodoSubscriptionRecord[]
@@ -642,7 +843,7 @@ export class DodoPaymentsService {
       return {
         ok: false,
         error:
-          'No active subscription or completed payment was found for that email in the current payment mode.',
+          'No active subscription or completed payment was found for that email address.',
       };
     } catch (err) {
       return {
@@ -673,12 +874,10 @@ export class DodoPaymentsService {
       };
     }
 
-    let event: DodoWebhookEvent & { data?: { product_id?: string; product_cart?: Array<{ product_id?: string }> } };
+    let event: DodoWebhookEvent;
     try {
       const wh = new Webhook(webhookSecret);
-      event = wh.verify(rawBody, headers) as DodoWebhookEvent & {
-        data?: { product_id?: string; product_cart?: Array<{ product_id?: string }> };
-      };
+      event = wh.verify(rawBody, headers) as DodoWebhookEvent;
     } catch {
       return {
         ok: false,

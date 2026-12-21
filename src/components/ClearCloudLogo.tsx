@@ -64,7 +64,7 @@ export function ClearCloudLogo({
         <span
           className={`font-display font-bold tracking-tight text-stone-900 dark:text-stone-50 ${textClass}`}
         >
-          Clear
+          MyClear
           <span className="text-orange-600 dark:text-orange-400">Cloud</span>
         </span>
       )}

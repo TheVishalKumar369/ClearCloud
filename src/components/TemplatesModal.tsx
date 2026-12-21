@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
+  Box,
   Briefcase,
   Cpu,
   Palette,
@@ -21,6 +22,7 @@ interface TemplatesModalProps {
 
 const TEMPLATE_TABS: { id: 'all' | TemplateCategory; label: string }[] = [
   { id: 'all', label: 'All' },
+  { id: 'containers', label: 'Docker App Boxes' },
   { id: 'business', label: 'Business' },
   { id: 'creators', label: 'Creators' },
   { id: 'apps', label: 'AI & Apps' },
@@ -28,6 +30,8 @@ const TEMPLATE_TABS: { id: 'all' | TemplateCategory; label: string }[] = [
 
 function categoryIcon(category: TemplateCategory) {
   switch (category) {
+    case 'containers':
+      return Box;
     case 'business':
       return Briefcase;
     case 'creators':
@@ -57,6 +61,7 @@ export function TemplatesModal({
   const counts = useMemo(() => {
     const map: Record<'all' | TemplateCategory, number> = {
       all: TEMPLATE_CATALOG.length,
+      containers: 0,
       business: 0,
       creators: 0,
       apps: 0,

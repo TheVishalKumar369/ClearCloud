@@ -23,7 +23,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error('ClearCloud ErrorBoundary caught:', error, info);
+    console.error('MyClearCloud ErrorBoundary caught:', error, info);
   }
 
   render() {
@@ -32,7 +32,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         <div className="flex min-h-dvh items-center justify-center bg-[#f7f2e8] p-6 text-stone-900 dark:bg-[#050505] dark:text-stone-100">
           <div className="max-w-md rounded-2xl border border-[#e6decb] bg-[#fffdf8] p-6 shadow-xl dark:border-[#2a221b] dark:bg-[#0e0d0c]">
             <h1 className="font-display text-lg font-semibold text-stone-900 dark:text-stone-100">
-              ClearCloud paused to protect your workspace
+              MyClearCloud paused to protect your workspace
             </h1>
             <p className="mt-2 text-xs leading-relaxed text-stone-600 dark:text-stone-300">
               A cloud sync or rendering issue occurred. Your local canvas data is safe.

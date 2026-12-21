@@ -4,16 +4,20 @@ import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
+  Box,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   CloudDownload,
+  Code2,
   Copy,
   Cpu,
   Database,
+  Download,
   FileText,
   FolderOpen,
+  GitBranch,
   Globe,
   KeyRound,
   Layers,
@@ -56,7 +60,18 @@ import {
   formatBytes,
   getBlockSecurityInfo,
 } from '../data/canvasTemplates';
-import { ServerAwsStatus, ServerCostSummary } from '../lib/awsApi';
+import {
+  DOCKER_BLUEPRINT_OPTIONS,
+  DOCKER_RUNTIME_OPTIONS,
+  DOCKER_SIZE_OPTIONS,
+  generateDockerfile,
+  getEffectiveDockerConfig,
+} from '../data/dockerGenerator';
+import {
+  ServerAwsStatus,
+  ServerCostSummary,
+  inspectGitHubRepo,
+} from '../lib/awsApi';
 import { CloudAwsConnectionRecord } from '../lib/firebase';
 import {
   AccountProfile,
@@ -65,9 +80,13 @@ import {
   BlockKind,
   CanvasBlock,
   CanvasStudioState,
+  DockerBlueprint,
+  DockerRuntime,
+  DockerSizeTier,
   RequestScenario,
   RequestTraceHop,
 } from '../types/canvas';
+import { LegalTab } from './LegalModal';
 import { SecurityConfirmRequest } from './SecurityConfirmModal';
 
 export type GuidedStepId = 'start' | 'build' | 'launch';
@@ -123,6 +142,11 @@ interface GuidedModeWorkspaceProps {
   onOpenCliDrawer: () => void;
   onOpenPricingDrawer: () => void;
   onRequestSecurityConfirm: (request: SecurityConfirmRequest) => void;
+  showTechDetails: boolean;
+  onToggleTechDetails: () => void;
+  onDeployAppBox: (blockId: string) => Promise<void>;
+  deployingBlockId: string | null;
+  onOpenLegal: (tab: LegalTab) => void;
   rightOffsetClass: string;
 }
 
@@ -165,56 +189,62 @@ const PLAIN_KIND_INFO: Record<
     icon: typeof Globe;
   }
 > = {
+  container: {
+    friendlyName: 'App Box (Docker)',
+    plainHint: 'Docker container that runs anywhere & launches live on AWS',
+    defaultSlug: 'my-app-box',
+    icon: Box,
+  },
   website: {
-    friendlyName: 'Website',
+    friendlyName: 'Website (CloudFront)',
     plainHint: 'Public pages for visitors',
     defaultSlug: 'my-website',
     icon: Globe,
   },
   api: {
-    friendlyName: 'App Brain',
+    friendlyName: 'App Server (API)',
     plainHint: 'Orders, forms, and logic',
-    defaultSlug: 'my-app-brain',
+    defaultSlug: 'my-app-server',
     icon: Server,
   },
   storage: {
-    friendlyName: 'File Folder',
+    friendlyName: 'File Storage (S3)',
     plainHint: 'Photos, PDFs, and downloads',
     defaultSlug: 'my-files',
     icon: FolderOpen,
   },
   database: {
-    friendlyName: 'Main Records',
+    friendlyName: 'Database (PostgreSQL)',
     plainHint: 'Customers, orders, and accounts',
     defaultSlug: 'my-records',
     icon: Database,
   },
   function: {
-    friendlyName: 'Background Task',
+    friendlyName: 'Background Task (Lambda)',
     plainHint: 'Emails, alerts, and automations',
     defaultSlug: 'my-helper-task',
     icon: Zap,
   },
   bedrock: {
-    friendlyName: 'AI Assistant',
+    friendlyName: 'AI Assistant (Bedrock)',
     plainHint: 'Answers questions safely',
     defaultSlug: 'my-ai-helper',
     icon: Cpu,
   },
   knowledgebase: {
-    friendlyName: 'Help Docs Memory',
+    friendlyName: 'Docs Search (AI RAG)',
     plainHint: 'AI reads uploaded PDFs & guides',
     defaultSlug: 'my-help-docs',
     icon: BookOpen,
   },
   cognito: {
-    friendlyName: 'User Sign-In',
+    friendlyName: 'User Sign-In (Cognito)',
     plainHint: 'Passwords and Google login',
     defaultSlug: 'my-user-login',
     icon: KeyRound,
   },
   dynamodb: {
-    friendlyName: 'Fast Memory',
+    friendlyName: 'Fast Table (DynamoDB)',
     plainHint: 'Chats, bookings, and quick lists',
     defaultSlug: 'my-quick-list',
     icon: Table2,
@@ -286,6 +316,11 @@ export function GuidedModeWorkspace({
   onOpenCliDrawer,
   onOpenPricingDrawer,
   onRequestSecurityConfirm,
+  showTechDetails,
+  onToggleTechDetails,
+  onDeployAppBox,
+  deployingBlockId,
+  onOpenLegal,
   rightOffsetClass,
 }: GuidedModeWorkspaceProps) {
   const [templateCategory, setTemplateCategory] = useState<'all' | TemplateCategory>('all');
@@ -296,7 +331,63 @@ export function GuidedModeWorkspace({
   const [connectFromId, setConnectFromId] = useState('');
   const [connectToId, setConnectToId] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [githubDrafts, setGithubDrafts] = useState<Record<string, string>>({});
+  const [detectingBlockId, setDetectingBlockId] = useState<string | null>(null);
+  const [detectFeedback, setDetectFeedback] = useState<
+    Record<string, { ok: boolean; message: string }>
+  >({});
   const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+
+  const handleDetectGitHub = async (block: CanvasBlock) => {
+    const cfg = getEffectiveDockerConfig(block);
+    const urlToCheck = (githubDrafts[block.id] ?? cfg.githubUrl ?? '').trim();
+    if (!urlToCheck) {
+      setDetectFeedback((prev) => ({
+        ...prev,
+        [block.id]: { ok: false, message: 'Paste a public GitHub link first.' },
+      }));
+      return;
+    }
+    setDetectingBlockId(block.id);
+    setDetectFeedback((prev) => {
+      const next = { ...prev };
+      delete next[block.id];
+      return next;
+    });
+    const res = await inspectGitHubRepo(urlToCheck);
+    setDetectingBlockId(null);
+    if (!res.ok) {
+      setDetectFeedback((prev) => ({
+        ...prev,
+        [block.id]: { ok: false, message: res.error || 'Could not inspect this repository.' },
+      }));
+      return;
+    }
+    const nextCfg = {
+      ...cfg,
+      blueprint: 'github' as DockerBlueprint,
+      githubUrl: res.normalizedUrl || urlToCheck,
+      runtime: (res.runtime ?? cfg.runtime) as DockerRuntime,
+      port: res.port ?? cfg.port,
+      detectedStack: res.detectedStack || 'Detected App',
+    };
+    onUpdateBlock(
+      block.id,
+      {
+        repo: nextCfg.githubUrl,
+        subtitle: `${nextCfg.detectedStack} · App Box`,
+        dockerConfig: nextCfg,
+      },
+      `Detected ${nextCfg.detectedStack} from GitHub for ${block.name}.`
+    );
+    setDetectFeedback((prev) => ({
+      ...prev,
+      [block.id]: {
+        ok: true,
+        message: `Detected ${nextCfg.detectedStack} (ready to pack & launch).`,
+      },
+    }));
+  };
 
   const handleCopyAddress = async (id: string, text: string) => {
     try {
@@ -316,6 +407,10 @@ export function GuidedModeWorkspace({
           (w.sourceId === a && w.targetId === b) || (w.sourceId === b && w.targetId === a)
       );
     const pairs: [BlockKind, BlockKind, string][] = [
+      ['container', 'database', 'Save records from App Box'],
+      ['container', 'storage', 'Save uploads from App Box'],
+      ['container', 'bedrock', 'Let App Box ask AI assistant'],
+      ['container', 'cognito', 'Add user sign-in to App Box'],
       ['website', 'api', 'Connect website to app brain'],
       ['website', 'cognito', 'Enable visitor sign-in'],
       ['api', 'database', 'Save records from app brain'],
@@ -485,6 +580,22 @@ export function GuidedModeWorkspace({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            onClick={onToggleTechDetails}
+            aria-pressed={showTechDetails}
+            title="Switch between Plain English and technical cloud details"
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              showTechDetails
+                ? 'border-orange-500/70 bg-orange-50 text-orange-800 dark:bg-orange-500/18 dark:text-orange-300'
+                : 'border-[#e4dac5] bg-[#fffdf8] text-stone-600 hover:border-orange-500/50 hover:text-stone-950 dark:border-[#24201c] dark:bg-[#12100e] dark:text-stone-300 dark:hover:text-orange-400'
+            }`}
+          >
+            <Code2 className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">
+              {showTechDetails ? 'Tech Details: On' : 'Plain English'}
+            </span>
+          </button>
+          <button
+            type="button"
             onClick={onUndo}
             disabled={!canUndo}
             title="Undo (Ctrl+Z)"
@@ -611,6 +722,23 @@ export function GuidedModeWorkspace({
                   : 'Cloud backup active'
                 : 'Auto-saved locally'}
             </p>
+            <div className="flex items-center gap-2 pt-1 text-[11px] text-stone-500 dark:text-stone-400">
+              <button
+                type="button"
+                onClick={() => onOpenLegal('privacy')}
+                className="underline-offset-2 hover:text-stone-900 hover:underline dark:hover:text-orange-300"
+              >
+                Privacy Policy
+              </button>
+              <span>·</span>
+              <button
+                type="button"
+                onClick={() => onOpenLegal('terms')}
+                className="underline-offset-2 hover:text-stone-900 hover:underline dark:hover:text-orange-300"
+              >
+                Terms
+              </button>
+            </div>
           </div>
         </aside>
 
@@ -665,10 +793,11 @@ export function GuidedModeWorkspace({
 
                 {/* Search + Category Filter */}
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="inline-flex items-center gap-1 rounded-xl border border-[#e6decb] bg-[#f2ece0] p-1 dark:border-[#24201c] dark:bg-[#151210]">
+                  <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[#e6decb] bg-[#f2ece0] p-1 dark:border-[#24201c] dark:bg-[#151210]">
                     {(
                       [
                         { id: 'all', label: 'All' },
+                        { id: 'containers', label: 'Docker App Boxes' },
                         { id: 'business', label: 'Business' },
                         { id: 'creators', label: 'Creators' },
                         { id: 'apps', label: 'Apps & AI' },
@@ -754,7 +883,7 @@ export function GuidedModeWorkspace({
                     Add a feature in one click
                   </p>
                   <p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
-                    ClearCloud names, secures, and connects it automatically.
+                    MyClearCloud names, secures, and connects it automatically.
                   </p>
 
                   <div className="mt-3.5 flex flex-wrap gap-2">
@@ -815,7 +944,8 @@ export function GuidedModeWorkspace({
                                     {block.name}
                                   </p>
                                   <p className="truncate text-xs text-stone-500 tabular-nums dark:text-stone-400">
-                                    {plain.friendlyName} · {isSleeping ? 'Paused ($0/mo)' : `$${block.monthlyEstimate.toFixed(2)}/mo`}
+                                    {showTechDetails ? block.awsBacking : plain.friendlyName} ·{' '}
+                                    {isSleeping ? 'Paused ($0/mo)' : `$${block.monthlyEstimate.toFixed(2)}/mo`}
                                   </p>
                                 </div>
                               </div>
@@ -842,7 +972,9 @@ export function GuidedModeWorkspace({
                                   <span>
                                     {block.kind === 'storage'
                                       ? `Files (${block.files?.length ?? 0})`
-                                      : 'Details'}
+                                      : block.kind === 'container'
+                                        ? 'Docker Box'
+                                        : 'Details'}
                                   </span>
                                   {isExpanded ? (
                                     <ChevronUp className="h-3.5 w-3.5" />
@@ -899,6 +1031,337 @@ export function GuidedModeWorkspace({
                                   </div>
                                 </div>
 
+                                {block.kind === 'container' && (() => {
+                                  const cfg = getEffectiveDockerConfig(block);
+                                  const draftUrl = githubDrafts[block.id] ?? cfg.githubUrl ?? '';
+                                  const feedback = detectFeedback[block.id];
+                                  const isDeploying = deployingBlockId === block.id;
+
+                                  return (
+                                    <div className="space-y-4">
+                                      {/* App Blueprint Picker */}
+                                      <div className="space-y-1.5">
+                                        <p className="text-[11px] font-semibold text-stone-700 dark:text-stone-300">
+                                          What is inside this Docker App Box?
+                                        </p>
+                                        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                                          {DOCKER_BLUEPRINT_OPTIONS.map((bp) => {
+                                            const active = cfg.blueprint === bp.id;
+                                            return (
+                                              <button
+                                                key={bp.id}
+                                                type="button"
+                                                onClick={() =>
+                                                  onUpdateBlock(
+                                                    block.id,
+                                                    {
+                                                      subtitle: bp.label,
+                                                      dockerConfig: {
+                                                        ...cfg,
+                                                        blueprint: bp.id,
+                                                        runtime: bp.defaultRuntime,
+                                                        port: bp.defaultPort,
+                                                        exposePublicUrl: bp.exposePublicUrl,
+                                                      },
+                                                    },
+                                                    `Set ${block.name} blueprint to ${bp.label}.`
+                                                  )
+                                                }
+                                                className={`rounded-xl border p-2.5 text-left transition-all ${
+                                                  active
+                                                    ? 'border-orange-500 bg-orange-50/90 text-stone-950 dark:bg-orange-500/15 dark:text-orange-100'
+                                                    : 'border-[#dfd5c0] bg-[#fbf7ee] text-stone-700 hover:border-orange-500/50 dark:border-[#2a241e] dark:bg-[#141210] dark:text-stone-300'
+                                                }`}
+                                              >
+                                                <p className="text-xs font-semibold">{bp.label}</p>
+                                                <p className="mt-0.5 text-[11px] leading-snug text-stone-500 dark:text-stone-400">
+                                                  {showTechDetails ? bp.techLabel : bp.plainDescription}
+                                                </p>
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+
+                                      {/* Power Size Picker (Zero Sliders) */}
+                                      <div className="space-y-1.5">
+                                        <p className="text-[11px] font-semibold text-stone-700 dark:text-stone-300">
+                                          Power &amp; speed size
+                                        </p>
+                                        <div className="grid grid-cols-3 gap-2">
+                                          {DOCKER_SIZE_OPTIONS.map((size) => {
+                                            const active = cfg.sizeTier === size.id;
+                                            return (
+                                              <button
+                                                key={size.id}
+                                                type="button"
+                                                onClick={() =>
+                                                  onUpdateBlock(
+                                                    block.id,
+                                                    {
+                                                      monthlyEstimate: size.monthlyEstimate,
+                                                      dockerConfig: {
+                                                        ...cfg,
+                                                        sizeTier: size.id as DockerSizeTier,
+                                                      },
+                                                    },
+                                                    `Set ${block.name} power to ${size.label} ($${size.monthlyEstimate}/mo).`
+                                                  )
+                                                }
+                                                className={`rounded-xl border p-2.5 text-left transition-all ${
+                                                  active
+                                                    ? 'border-orange-500 bg-orange-600 text-white dark:bg-orange-500 dark:text-black'
+                                                    : 'border-[#dfd5c0] bg-[#fbf7ee] text-stone-800 hover:border-orange-500/50 dark:border-[#2a241e] dark:bg-[#141210] dark:text-stone-200'
+                                                }`}
+                                              >
+                                                <div className="flex items-baseline justify-between gap-1">
+                                                  <span className="text-xs font-semibold">
+                                                    {size.label}
+                                                  </span>
+                                                  <span className="font-mono text-[11px] font-semibold tabular-nums">
+                                                    ${size.monthlyEstimate}/mo
+                                                  </span>
+                                                </div>
+                                                <p
+                                                  className={`mt-0.5 text-[10px] leading-snug ${
+                                                    active
+                                                      ? 'opacity-90'
+                                                      : 'text-stone-500 dark:text-stone-400'
+                                                  }`}
+                                                >
+                                                  {showTechDetails ? size.techSpec : size.plainNote}
+                                                </p>
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+
+                                      {/* Optional GitHub Link Auto-Detect */}
+                                      <div className="space-y-2 rounded-xl border border-[#e6decb] bg-[#fbf7ee] p-3 dark:border-[#24201c] dark:bg-[#13110f]">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <label
+                                            htmlFor={`guided-gh-${block.id}`}
+                                            className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-stone-800 dark:text-stone-200"
+                                          >
+                                            <GitBranch className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
+                                            <span>Optional GitHub project link</span>
+                                          </label>
+                                          {cfg.detectedStack && (
+                                            <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                                              {cfg.detectedStack}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="flex flex-wrap gap-2">
+                                          <input
+                                            id={`guided-gh-${block.id}`}
+                                            type="text"
+                                            value={draftUrl}
+                                            onChange={(e) =>
+                                              setGithubDrafts((prev) => ({
+                                                ...prev,
+                                                [block.id]: e.target.value,
+                                              }))
+                                            }
+                                            placeholder="https://github.com/owner/project"
+                                            className="h-9 min-w-[12rem] flex-1 rounded-xl border border-[#dfd5c0] bg-[#fffdf8] px-3 text-xs text-stone-900 placeholder:text-stone-400 focus:border-orange-500 focus:outline-none dark:border-[#2e261f] dark:bg-[#0e0d0c] dark:text-stone-100"
+                                          />
+                                          <button
+                                            type="button"
+                                            disabled={detectingBlockId === block.id}
+                                            onClick={() => void handleDetectGitHub(block)}
+                                            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-orange-500/50 bg-orange-50 px-3 text-xs font-semibold text-orange-800 hover:bg-orange-100 disabled:opacity-50 dark:bg-orange-500/15 dark:text-orange-300"
+                                          >
+                                            <RefreshCw
+                                              className={`h-3.5 w-3.5 ${
+                                                detectingBlockId === block.id ? 'animate-spin' : ''
+                                              }`}
+                                            />
+                                            <span>
+                                              {detectingBlockId === block.id
+                                                ? 'Detecting...'
+                                                : 'Detect App Setup'}
+                                            </span>
+                                          </button>
+                                        </div>
+                                        {feedback && (
+                                          <p
+                                            className={`text-[11px] ${
+                                              feedback.ok
+                                                ? 'text-emerald-700 dark:text-emerald-400'
+                                                : 'text-orange-700 dark:text-orange-400'
+                                            }`}
+                                          >
+                                            {feedback.message}
+                                          </p>
+                                        )}
+                                        {/* Fallback Manual Runtime Buttons */}
+                                        <div className="flex flex-wrap gap-1.5 pt-1">
+                                          {DOCKER_RUNTIME_OPTIONS.map((rt) => {
+                                            const active = cfg.runtime === rt.id;
+                                            return (
+                                              <button
+                                                key={rt.id}
+                                                type="button"
+                                                onClick={() =>
+                                                  onUpdateBlock(
+                                                    block.id,
+                                                    {
+                                                      dockerConfig: {
+                                                        ...cfg,
+                                                        runtime: rt.id,
+                                                        port: rt.defaultPort,
+                                                      },
+                                                    },
+                                                    `Switched ${block.name} runtime to ${rt.plainLabel}.`
+                                                  )
+                                                }
+                                                className={`h-7 rounded-lg border px-2.5 text-[11px] font-medium transition-colors ${
+                                                  active
+                                                    ? 'border-orange-500 bg-orange-600 text-white dark:bg-orange-500 dark:text-black'
+                                                    : 'border-[#dfd5c0] bg-[#fffdf8] text-stone-600 hover:border-orange-500/40 dark:border-[#2a241e] dark:bg-[#0e0d0c] dark:text-stone-400'
+                                                }`}
+                                              >
+                                                {showTechDetails ? rt.techLabel : rt.plainLabel}
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+
+                                      {/* Access + Auto-Pause + Live Launch / Download */}
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (cfg.exposePublicUrl) {
+                                              onUpdateBlock(
+                                                block.id,
+                                                {
+                                                  dockerConfig: { ...cfg, exposePublicUrl: false },
+                                                },
+                                                `Set ${block.name} to Private Internal Box.`
+                                              );
+                                              return;
+                                            }
+                                            if (cfg.blueprint === 'worker') {
+                                              onRequestSecurityConfirm({
+                                                title: `Give ${block.name} a public web link?`,
+                                                description:
+                                                  'Background automations usually stay private so only your own app can reach them.',
+                                                consequences: [
+                                                  'Anyone on the internet will be able to reach this App Box address.',
+                                                ],
+                                                confirmLabel: 'Make Public (Manual)',
+                                                tone: 'security',
+                                                onConfirm: () =>
+                                                  onUpdateBlock(
+                                                    block.id,
+                                                    {
+                                                      dockerConfig: { ...cfg, exposePublicUrl: true },
+                                                    },
+                                                    `Enabled public web link on ${block.name}.`
+                                                  ),
+                                              });
+                                              return;
+                                            }
+                                            onUpdateBlock(
+                                              block.id,
+                                              {
+                                                dockerConfig: { ...cfg, exposePublicUrl: true },
+                                              },
+                                              `Enabled public web link on ${block.name}.`
+                                            );
+                                          }}
+                                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#dfd5c0] px-2.5 text-xs font-medium text-stone-700 hover:border-orange-500/50 dark:border-[#2c251e] dark:text-stone-300"
+                                        >
+                                          <Globe className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
+                                          <span>
+                                            {cfg.exposePublicUrl
+                                              ? 'Public Web Link: On'
+                                              : 'Private Internal Box'}
+                                          </span>
+                                        </button>
+
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            onUpdateBlock(
+                                              block.id,
+                                              {
+                                                dockerConfig: {
+                                                  ...cfg,
+                                                  autoPause: !cfg.autoPause,
+                                                },
+                                              },
+                                              `${!cfg.autoPause ? 'Enabled' : 'Disabled'} auto-pause for ${block.name}.`
+                                            )
+                                          }
+                                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#dfd5c0] px-2.5 text-xs font-medium text-stone-700 hover:border-orange-500/50 dark:border-[#2c251e] dark:text-stone-300"
+                                        >
+                                          <Power className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
+                                          <span>
+                                            Auto-Pause: {cfg.autoPause ? 'On' : 'Off'}
+                                          </span>
+                                        </button>
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                                        <button
+                                          type="button"
+                                          disabled={isDeploying}
+                                          onClick={() => void onDeployAppBox(block.id)}
+                                          className="glow-orange-cta inline-flex h-9 items-center gap-1.5 rounded-xl bg-orange-600 px-3.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-55 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
+                                        >
+                                          <Rocket className="h-3.5 w-3.5" />
+                                          <span>
+                                            {isDeploying
+                                              ? 'Packing & Launching...'
+                                              : cfg.liveAwsDeployed
+                                                ? 'Update Live on AWS'
+                                                : 'Launch Live to AWS'}
+                                          </span>
+                                        </button>
+
+                                        <button
+                                          type="button"
+                                          onClick={onOpenCliDrawer}
+                                          className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#dfd5c0] bg-[#f5efe3] px-3.5 text-xs font-semibold text-stone-800 hover:border-orange-500/60 dark:border-[#2c251e] dark:bg-[#161311] dark:text-stone-200"
+                                        >
+                                          <Download className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
+                                          <span>Download App Pack</span>
+                                        </button>
+                                      </div>
+
+                                      {showTechDetails && (
+                                        <div className="space-y-1.5 rounded-xl border border-[#e6decb] bg-[#fbf7ee] p-3 dark:border-[#24201c] dark:bg-[#110f0d]">
+                                          <div className="flex items-center justify-between text-[11px] font-mono text-stone-500 dark:text-stone-400">
+                                            <span>
+                                              Dockerfile · Port {cfg.port} · {block.awsBacking}
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleCopyAddress(
+                                                  `df-${block.id}`,
+                                                  generateDockerfile(block)
+                                                )
+                                              }
+                                              className="font-sans font-semibold text-orange-700 hover:underline dark:text-orange-400"
+                                            >
+                                              {copiedId === `df-${block.id}` ? 'Copied' : 'Copy'}
+                                            </button>
+                                          </div>
+                                          <pre className="max-h-40 overflow-auto rounded-lg bg-[#f2ece0] p-2.5 font-mono text-[10px] leading-relaxed text-stone-800 dark:bg-[#080706] dark:text-stone-300">
+                                            {generateDockerfile(block)}
+                                          </pre>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+
                                 {block.kind === 'storage' && (
                                   <div className="space-y-2.5">
                                     <input
@@ -930,13 +1393,14 @@ export function GuidedModeWorkspace({
                                             onToggleCors(block.id);
                                             return;
                                           }
-                                          onRequestSecurityConfirm({
-                                            title: `Disable browser uploads on ${block.name}?`,
-                                            description:
-                                              'Turning off CORS stops visitors from uploading photos or files from your website.',
-                                            consequences: [
-                                              'Website uploads to this folder will fail with a security block.',
-                                            ],
+                                            onRequestSecurityConfirm({
+                                              title: `Disable browser uploads on ${block.name}?`,
+                                              description: showTechDetails
+                                                ? 'Turning off CORS stops visitors from uploading photos or files from your website.'
+                                                : 'Turning off website uploads stops visitors from sending photos or files from your website.',
+                                              consequences: [
+                                                'Website uploads to this folder will fail with a security block.',
+                                              ],
                                             confirmLabel: 'Disable Manually',
                                             tone: 'security',
                                             onConfirm: () => onToggleCors(block.id),
@@ -1391,26 +1855,56 @@ export function GuidedModeWorkspace({
                   )}
                 </section>
 
-                {/* Monthly Budget Cap */}
-                <section className="rounded-2xl border border-[#e6decb] bg-[#fffdf8] p-5 dark:border-[#24201c] dark:bg-[#0e0d0c]">
-                  <div className="flex items-center justify-between text-xs">
+                {/* Monthly Budget Cap (Button Presets + Stepper — Zero Sliders) */}
+                <section className="space-y-3 rounded-2xl border border-[#e6decb] bg-[#fffdf8] p-5 dark:border-[#24201c] dark:bg-[#0e0d0c]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="font-semibold text-stone-950 dark:text-stone-100">
                       Monthly Spending Limit
                     </span>
-                    <span className="font-mono font-semibold text-stone-950 tabular-nums dark:text-orange-400">
-                      ${studio.monthlyBudgetCap}/mo
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        aria-label="Decrease monthly spending limit by $5"
+                        disabled={studio.monthlyBudgetCap <= 5}
+                        onClick={() => onBudgetChange(Math.max(5, studio.monthlyBudgetCap - 5))}
+                        className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#dfd5c0] bg-[#f5efe3] font-mono text-xs font-semibold text-stone-800 transition-colors hover:border-orange-500/60 disabled:opacity-35 dark:border-[#2e261f] dark:bg-[#171412] dark:text-stone-200"
+                      >
+                        −
+                      </button>
+                      <span className="min-w-[4.5rem] text-center font-mono font-semibold text-stone-950 tabular-nums dark:text-orange-400">
+                        ${studio.monthlyBudgetCap}/mo
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="Increase monthly spending limit by $5"
+                        disabled={studio.monthlyBudgetCap >= 250}
+                        onClick={() => onBudgetChange(Math.min(250, studio.monthlyBudgetCap + 5))}
+                        className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#dfd5c0] bg-[#f5efe3] font-mono text-xs font-semibold text-stone-800 transition-colors hover:border-orange-500/60 disabled:opacity-35 dark:border-[#2e261f] dark:bg-[#171412] dark:text-stone-200"
+                      >
+                        +
+                      </button>
+                    </div>
                   </div>
-                  <input
-                    type="range"
-                    min={5}
-                    max={150}
-                    step={5}
-                    value={studio.monthlyBudgetCap}
-                    onChange={(e) => onBudgetChange(Number(e.target.value))}
-                    className="mt-2.5 w-full accent-orange-600 dark:accent-orange-500"
-                  />
-                  <p className="mt-1 text-xs text-stone-500 tabular-nums dark:text-stone-400">
+                  <div className="grid grid-cols-5 gap-2">
+                    {[10, 25, 50, 100, 150].map((preset) => {
+                      const active = studio.monthlyBudgetCap === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => onBudgetChange(preset)}
+                          className={`flex h-9 items-center justify-center rounded-xl border font-mono text-xs font-semibold tabular-nums transition-colors ${
+                            active
+                              ? 'border-orange-500 bg-orange-600 text-white dark:bg-orange-500 dark:text-black'
+                              : 'border-[#dfd5c0] bg-[#f5efe3] text-stone-700 hover:border-orange-500/50 hover:text-stone-950 dark:border-[#2a241e] dark:bg-[#151210] dark:text-stone-300 dark:hover:text-orange-300'
+                          }`}
+                        >
+                          ${preset}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-xs text-stone-500 tabular-nums dark:text-stone-400">
                     Current estimate: ${monthlySpend.toFixed(2)}/mo {overBudget ? '— over limit' : '— within budget'}
                   </p>
                 </section>
@@ -1425,37 +1919,69 @@ export function GuidedModeWorkspace({
                       Connect real cloud &amp; live stage
                     </h2>
                     <p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
-                      ClearCloud never touches your live AWS account or production stage without your manual action.
+                      MyClearCloud never touches your live cloud account or production stage without your manual action.
                     </p>
                   </div>
 
                   {/* AWS Connection Row */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#e6decb] bg-[#fbf7ee] p-3.5 dark:border-[#24201c] dark:bg-[#13110f]">
-                    <div>
-                      <p className="text-xs font-semibold text-stone-950 dark:text-stone-100">
-                        AWS Cloud Account
-                      </p>
-                      <p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
-                        {cloudConnections.some((c) => c.accountProfile === studio.accountProfile)
-                          ? 'IAM role linked manually'
-                          : serverStatus?.mode === 'aws-live'
-                            ? `Live AWS (${serverStatus.accountId})`
-                            : 'Not connected yet — requires manual IAM approval'}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={onOpenAwsConnect}
-                      className="glow-orange-cta inline-flex h-9 items-center gap-1.5 rounded-xl bg-orange-600 px-3.5 text-xs font-semibold text-white hover:bg-orange-500 dark:bg-orange-500 dark:text-black"
-                    >
-                      <Rocket className="h-3.5 w-3.5" />
-                      <span>
-                        {cloudConnections.some((c) => c.accountProfile === studio.accountProfile)
-                          ? 'Manage AWS Role'
-                          : 'Connect AWS Manually'}
-                      </span>
-                    </button>
-                  </div>
+                  {(() => {
+                    const activeConn = cloudConnections.find(
+                      (c) => c.accountProfile === studio.accountProfile
+                    );
+                    const isReadOnlyConn = Boolean(activeConn?.roleArn.includes('ReadOnly'));
+                    return (
+                      <div className="space-y-3 rounded-xl border border-[#e6decb] bg-[#fbf7ee] p-3.5 dark:border-[#24201c] dark:bg-[#13110f]">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <p className="text-xs font-semibold text-stone-950 dark:text-stone-100">
+                              {showTechDetails ? 'AWS Cloud Account (IAM Role)' : 'Your AWS Account'}
+                            </p>
+                            <p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
+                              {activeConn
+                                ? isReadOnlyConn
+                                  ? 'Connected in Read-Only Audit mode (cannot modify AWS)'
+                                  : 'Connected with Scoped Deploy Role (Docker + Auto-Sleep)'
+                                : serverStatus?.mode === 'aws-live'
+                                  ? `Live AWS (${serverStatus.accountId})`
+                                  : 'Not connected — start Read-Only or export your Docker pack with zero access'}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={onOpenCliDrawer}
+                              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#d6c9b0] bg-[#fffdf8] px-3 text-xs font-medium text-stone-800 hover:border-orange-500 hover:text-orange-700 dark:border-[#2f2720] dark:bg-[#0e0d0c] dark:text-stone-200 dark:hover:border-orange-500 dark:hover:text-orange-300"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              <span>No AWS? Download Pack</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onOpenAwsConnect}
+                              className="glow-orange-cta inline-flex h-9 items-center gap-1.5 rounded-xl bg-orange-600 px-3.5 text-xs font-semibold text-white hover:bg-orange-500 dark:bg-orange-500 dark:text-black"
+                            >
+                              <Rocket className="h-3.5 w-3.5" />
+                              <span>
+                                {activeConn
+                                  ? 'Manage AWS Role'
+                                  : 'Connect AWS Safely'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-[#ece3d2] pt-2.5 text-[11px] text-stone-500 dark:border-[#201c18] dark:text-stone-400">
+                          <span className="inline-flex items-center gap-1">
+                            <ShieldCheck className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                            <span>No AWS passwords or permanent keys</span>
+                          </span>
+                          <span>·</span>
+                          <span>Read-Only start option</span>
+                          <span>·</span>
+                          <span>Revoke in 1 click in AWS</span>
+                        </p>
+                      </div>
+                    );
+                  })()}
 
                   {/* Environment Stage */}
                   <div className="grid grid-cols-3 gap-2">
@@ -1591,7 +2117,9 @@ export function GuidedModeWorkspace({
                           onClick={onOpenCliDrawer}
                           className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#dfd5c0] px-3 text-xs font-medium text-stone-700 hover:bg-[#f2ece0] dark:border-[#2c251e] dark:text-stone-300 dark:hover:bg-[#171412]"
                         >
-                          <span>Code Export (.sh / .tf)</span>
+                          <span>
+                            {showTechDetails ? 'Docker, CLI & Terraform' : 'Download App Pack'}
+                          </span>
                         </button>
                         <button
                           type="button"
