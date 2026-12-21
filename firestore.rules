@@ -1,0 +1,249 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Shared Security Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidRegion(r) {
+      return r is string && r in ['us-east-1', 'us-west-2', 'eu-central-1', 'ap-south-1'];
+    }
+
+    function isValidProfileSlug(p) {
+      return p is string && p in ['dev-sandbox', 'staging-aws', 'prod-aws'];
+    }
+
+    function isValidAutoSleep(p) {
+      return p is string && p in ['off', '7d', '14d'];
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId))
+        && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid;
+    }
+
+    // ---- Validation Blueprints (Anti-Update-Gap) ----
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'defaultRegion', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'defaultRegion', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 200
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && isValidRegion(data.defaultRegion)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspace(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'accountProfile',
+          'region',
+          'monthlyBudgetCap',
+          'autoSleepPolicy',
+          'blocks',
+          'wires',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'accountProfile',
+          'region',
+          'monthlyBudgetCap',
+          'autoSleepPolicy',
+          'blocks',
+          'wires',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidProfileSlug(data.accountProfile)
+        && isValidRegion(data.region)
+        && data.monthlyBudgetCap is number
+        && data.monthlyBudgetCap >= 5
+        && data.monthlyBudgetCap <= 10000
+        && isValidAutoSleep(data.autoSleepPolicy)
+        && data.blocks is list
+        && data.blocks.size() <= 40
+        && (data.blocks.size() == 0 || data.blocks[0] is map)
+        && data.wires is list
+        && data.wires.size() <= 80
+        && (data.wires.size() == 0 || data.wires[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAwsConnection(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'accountProfile',
+          'label',
+          'roleArn',
+          'externalId',
+          'region',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'accountProfile',
+          'label',
+          'roleArn',
+          'externalId',
+          'region',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidProfileSlug(data.accountProfile)
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 80
+        && data.roleArn is string
+        && data.roleArn.size() >= 25
+        && data.roleArn.size() <= 160
+        && data.roleArn.matches('^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@-]{1,64}$')
+        && data.externalId is string
+        && data.externalId.size() >= 12
+        && data.externalId.size() <= 64
+        && data.externalId.matches('^[a-zA-Z0-9_\\-]{12,64}$')
+        && isValidRegion(data.region)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---- Users (Private PII strictly isolated to owner) ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'defaultRegion', 'updatedAt']);
+
+      allow delete: if false;
+
+      // ---- Cloud-Synced Workspaces ----
+      match /workspaces/{workspaceId} {
+        allow get: if isValidId(userId) && isValidId(workspaceId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(workspaceId)
+          && isOwner(userId)
+          && isValidWorkspace(incoming(), userId)
+          && incoming().accountProfile == workspaceId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(workspaceId)
+          && isOwner(userId)
+          && isValidWorkspace(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().accountProfile == existing().accountProfile
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'region',
+            'monthlyBudgetCap',
+            'autoSleepPolicy',
+            'blocks',
+            'wires',
+            'updatedAt'
+          ])
+          && parentUserExists(userId);
+
+        allow delete: if isValidId(userId)
+          && isValidId(workspaceId)
+          && isOwner(userId)
+          && parentUserExists(userId);
+      }
+
+      // ---- AWS Cross-Account IAM Role Connections ----
+      match /awsConnections/{connectionId} {
+        allow get: if isValidId(userId) && isValidId(connectionId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(connectionId)
+          && isOwner(userId)
+          && isValidAwsConnection(incoming(), userId)
+          && incoming().accountProfile == connectionId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(connectionId)
+          && isOwner(userId)
+          && isValidAwsConnection(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().accountProfile == existing().accountProfile
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'label',
+            'roleArn',
+            'externalId',
+            'region',
+            'updatedAt'
+          ])
+          && parentUserExists(userId);
+
+        allow delete: if isValidId(userId)
+          && isValidId(connectionId)
+          && isOwner(userId)
+          && parentUserExists(userId);
+      }
+    }
+  }
+}

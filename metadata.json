@@ -1,0 +1,6 @@
+{
+  "name": "ClearCloud",
+  "description": "Zero-configuration AWS control plane for everyday deployments, S3 storage, managed databases, and spend guardrails.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

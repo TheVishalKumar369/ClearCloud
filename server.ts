@@ -1,0 +1,1172 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import express from 'express';
+import { createServer as createViteServer } from 'vite';
+import { AwsBridge } from './server/awsBridge.ts';
+import {
+  buildCloudFormationBundle,
+  isValidExternalId,
+  isValidIamRoleArn,
+  verifyAwsCrossAccountRole,
+} from './server/awsOnboarding.ts';
+import { DodoPaymentsService } from './server/dodoPayments.ts';
+import { LicenseManager } from './server/licenseManager.ts';
+import {
+  buildTemplateHtml,
+  guessContentType,
+  isValidBucketOrSlug,
+  isValidRegion,
+  normalizeSlug,
+  sanitizeObjectKey,
+  validateSafeHttpsUrl,
+  WorkspaceStore,
+} from './server/workspaceStore.ts';
+import type { ComputeTier, ContainerService, OverviewData, ServiceEnvVar } from './src/types.ts';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Ephemeral in-memory HMAC key for local presigned download links
+const SHARE_LINK_SECRET = crypto.randomBytes(32);
+
+const store = new WorkspaceStore();
+const aws = new AwsBridge();
+const licenseManager = new LicenseManager();
+const dodoPayments = new DodoPaymentsService();
+
+function signLocalShareToken(bucket: string, key: string, expiresAtMs: number): string {
+  const payload = Buffer.from(JSON.stringify({ bucket, key, exp: expiresAtMs })).toString('base64url');
+  const sig = crypto.createHmac('sha256', SHARE_LINK_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyLocalShareToken(token: string): { bucket: string; key: string } | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expected = crypto.createHmac('sha256', SHARE_LINK_SECRET).update(payload).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
+      bucket: string;
+      key: string;
+      exp: number;
+    };
+    if (Date.now() > decoded.exp) return null;
+    if (!isValidBucketOrSlug(decoded.bucket)) return null;
+    const safeKey = sanitizeObjectKey(decoded.key);
+    if (!safeKey) return null;
+    return { bucket: decoded.bucket, key: safeKey };
+  } catch {
+    return null;
+  }
+}
+
+async function startServer(): Promise<void> {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  const resolvePublicBaseUrl = (req: express.Request): string => {
+    const configuredAppUrl = (process.env.APP_URL || '').trim();
+    if (
+      configuredAppUrl &&
+      configuredAppUrl.startsWith('https://') &&
+      configuredAppUrl !== 'MY_APP_URL'
+    ) {
+      return configuredAppUrl.replace(/\/+$/, '');
+    }
+    return `${req.protocol}://${req.get('host')}`;
+  };
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Dodo Payments Standard Webhooks MUST receive raw unparsed JSON bytes before express.json()
+  app.post(
+    '/api/billing/dodo/webhook',
+    express.raw({ type: 'application/json', limit: '1mb' }),
+    (req, res) => {
+      const rawBody = Buffer.isBuffer(req.body) ? req.body.toString('utf-8') : '';
+      const webhookId = typeof req.headers['webhook-id'] === 'string' ? req.headers['webhook-id'] : '';
+      const webhookTimestamp =
+        typeof req.headers['webhook-timestamp'] === 'string' ? req.headers['webhook-timestamp'] : '';
+      const webhookSignature =
+        typeof req.headers['webhook-signature'] === 'string' ? req.headers['webhook-signature'] : '';
+
+      if (!rawBody || !webhookId || !webhookTimestamp || !webhookSignature) {
+        res.status(400).json({ error: 'Missing required Dodo Standard Webhooks headers or payload.' });
+        return;
+      }
+
+      const result = dodoPayments.handleWebhook(
+        rawBody,
+        {
+          'webhook-id': webhookId,
+          'webhook-timestamp': webhookTimestamp,
+          'webhook-signature': webhookSignature,
+        },
+        licenseManager
+      );
+
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.status(200).json({ received: true, eventType: result.eventType, activated: result.activated });
+    }
+  );
+
+  app.use(express.json({ limit: '8mb' }));
+
+  // ---- Workspace & AWS Status ----
+  app.get('/api/status', async (_req, res) => {
+    const state = store.getState();
+    const status = await aws.getStatus(state.defaultRegion);
+    res.json(status);
+  });
+
+  app.patch('/api/region', (req, res) => {
+    const region = req.body?.region;
+    if (!isValidRegion(region)) {
+      res.status(400).json({ error: 'Invalid AWS region.' });
+      return;
+    }
+    store.setDefaultRegion(region);
+    res.json({ region });
+  });
+
+  // ---- Fair-Code Commercial License Verification ----
+  app.get('/api/license/status', (_req, res) => {
+    res.json(licenseManager.getStatus());
+  });
+
+  app.post('/api/license/activate', (req, res) => {
+    const rawKey = typeof req.body?.licenseKey === 'string' ? req.body.licenseKey : '';
+    const result = licenseManager.activateKey(rawKey);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error, status: result.status });
+      return;
+    }
+    res.json({ status: result.status });
+  });
+
+  app.post('/api/license/deactivate', (_req, res) => {
+    const result = licenseManager.deactivate();
+    if (!result.ok) {
+      res.status(409).json({ error: result.error, status: result.status });
+      return;
+    }
+    res.json({ status: result.status });
+  });
+
+  // ---- Dodo Payments Billing (Merchant of Record — Nepal-friendly global checkout) ----
+  app.get('/api/billing/status', (_req, res) => {
+    const dodo = dodoPayments.getStatus();
+    const checkoutAvailable =
+      dodo.configured &&
+      (dodo.availableProducts.proMonthly ||
+        dodo.availableProducts.proYearly ||
+        dodo.availableProducts.teamMonthly ||
+        dodo.availableProducts.teamYearly);
+
+    res.json({
+      provider: 'dodo_payments',
+      checkoutAvailable,
+      availableProducts: dodo.availableProducts,
+      license: licenseManager.getStatus(),
+    });
+  });
+
+  app.post('/api/billing/checkout', async (req, res) => {
+    const tier = req.body?.tier === 'team' ? 'team' : 'pro';
+    const billingCycle = req.body?.billingCycle === 'monthly' ? 'monthly' : 'yearly';
+    const customerEmail =
+      typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim() : '';
+    const customerName =
+      typeof req.body?.customerName === 'string'
+        ? req.body.customerName.trim().slice(0, 120)
+        : undefined;
+
+    if (!customerEmail || customerEmail.length > 200 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+      res.status(400).json({ error: 'Please enter a valid billing email address for your receipt.' });
+      return;
+    }
+
+    const safeBaseUrl = resolvePublicBaseUrl(req);
+    const returnUrl = `${safeBaseUrl}/?billing=success&provider=dodo&tier=${tier}`;
+    const session = await dodoPayments.createCheckoutSession({
+      tier,
+      billingCycle,
+      customerEmail,
+      customerName,
+      returnUrl,
+    });
+    if (!session.ok) {
+      res.status(session.missingConfig ? 503 : 400).json({
+        error: session.error,
+        checkoutUnavailable: Boolean(session.missingConfig),
+      });
+      return;
+    }
+    res.json({
+      checkoutUrl: session.checkoutUrl,
+      sessionId: session.sessionId,
+    });
+  });
+
+  app.post('/api/billing/verify-session', async (req, res) => {
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+    const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId.trim() : '';
+    const subscriptionId =
+      typeof req.body?.subscriptionId === 'string' ? req.body.subscriptionId.trim() : '';
+
+    if (!sessionId && !paymentId && !subscriptionId) {
+      res.status(400).json({ error: 'Missing checkout session, payment, or subscription ID to verify.' });
+      return;
+    }
+
+    const verified = await dodoPayments.verifyCheckout(
+      { sessionId, paymentId, subscriptionId },
+      licenseManager
+    );
+    if (!verified.ok) {
+      res.status(verified.pending ? 202 : 400).json({
+        verified: false,
+        pending: Boolean(verified.pending),
+        error: verified.error,
+        license: licenseManager.getStatus(),
+      });
+      return;
+    }
+
+    res.json({
+      verified: true,
+      tier: verified.tier,
+      email: verified.email,
+      license: licenseManager.getStatus(),
+    });
+  });
+
+  app.post('/api/billing/restore', async (req, res) => {
+    const customerEmail =
+      typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim() : '';
+    if (!customerEmail || customerEmail.length > 200 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+      res.status(400).json({ error: 'Please enter the billing email address used during checkout.' });
+      return;
+    }
+
+    const restored = await dodoPayments.restorePurchaseByEmail(customerEmail, licenseManager);
+    if (!restored.ok) {
+      res.status(404).json({
+        verified: false,
+        error: restored.error,
+        license: licenseManager.getStatus(),
+      });
+      return;
+    }
+
+    res.json({
+      verified: true,
+      tier: restored.tier,
+      email: restored.email,
+      license: licenseManager.getStatus(),
+    });
+  });
+
+  // Backwards-compatible Dodo status & checkout routes
+  app.get('/api/billing/dodo/status', (_req, res) => {
+    const dodo = dodoPayments.getStatus();
+    res.json({
+      provider: 'dodo_payments',
+      configured: dodo.configured,
+      availableProducts: dodo.availableProducts,
+    });
+  });
+
+  app.post('/api/billing/dodo/checkout', async (req, res) => {
+    const tier = req.body?.tier === 'team' ? 'team' : 'pro';
+    const billingCycle = req.body?.billingCycle === 'monthly' ? 'monthly' : 'yearly';
+    const customerEmail =
+      typeof req.body?.customerEmail === 'string' ? req.body.customerEmail.trim() : '';
+    const customerName =
+      typeof req.body?.customerName === 'string'
+        ? req.body.customerName.trim().slice(0, 120)
+        : undefined;
+
+    if (!customerEmail || customerEmail.length > 200 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+      res.status(400).json({ error: 'Please enter a valid email address for your Dodo Payments receipt.' });
+      return;
+    }
+
+    const safeBaseUrl = resolvePublicBaseUrl(req);
+    const returnUrl = `${safeBaseUrl}/?billing=success&provider=dodo&tier=${tier}`;
+
+    const session = await dodoPayments.createCheckoutSession({
+      tier,
+      billingCycle,
+      customerEmail,
+      customerName,
+      returnUrl,
+    });
+
+    if (!session.ok) {
+      res.status(session.missingConfig ? 503 : 400).json({
+        error: session.error,
+        missingConfig: Boolean(session.missingConfig),
+      });
+      return;
+    }
+
+    res.json({
+      checkoutUrl: session.checkoutUrl,
+      sessionId: session.sessionId,
+      environment: session.environment,
+    });
+  });
+
+  // ---- 1-Click AWS CloudFormation Cross-Account IAM Role Onboarding ----
+  app.get('/api/aws/cloudformation/template', (req, res) => {
+    const region = isValidRegion(req.query.region)
+      ? req.query.region
+      : store.getState().defaultRegion;
+    const providedExtId =
+      typeof req.query.externalId === 'string' ? req.query.externalId : undefined;
+    const bundle = buildCloudFormationBundle(region, providedExtId);
+    res.json(bundle);
+  });
+
+  app.post('/api/aws/cloudformation/verify-role', async (req, res) => {
+    const roleArn = typeof req.body?.roleArn === 'string' ? req.body.roleArn.trim() : '';
+    const externalId = typeof req.body?.externalId === 'string' ? req.body.externalId.trim() : '';
+    const region = isValidRegion(req.body?.region)
+      ? req.body.region
+      : store.getState().defaultRegion;
+
+    if (!isValidIamRoleArn(roleArn)) {
+      res.status(400).json({
+        error:
+          'Invalid IAM Role ARN. Expected format: arn:aws:iam::123456789012:role/ClearCloudControlPlaneRole',
+      });
+      return;
+    }
+    if (!isValidExternalId(externalId)) {
+      res.status(400).json({
+        error: 'External ID must be 12–64 alphanumeric, underscore, or hyphen characters.',
+      });
+      return;
+    }
+
+    const result = await verifyAwsCrossAccountRole(roleArn, externalId, region);
+    if (!result.verified) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  // ---- Overview ----
+  app.get('/api/overview', async (_req, res) => {
+    const state = store.getState();
+    const status = await aws.getStatus(state.defaultRegion);
+    const liveBuckets = status.mode === 'aws-live' ? await aws.listS3Buckets(status.region) : null;
+    const buckets = liveBuckets ?? store.listLocalBuckets();
+    const costs = store.computeLocalCostOverview();
+
+    const idleActive = state.idleResources.filter((r) => r.status === 'idle');
+    const idleSavingsUsd = Number(
+      idleActive.reduce((sum, r) => sum + r.monthlySavingsUsd, 0).toFixed(2)
+    );
+
+    const recentDeployments = [
+      ...state.sites.map((s) => ({
+        id: s.id,
+        kind: 'static' as const,
+        name: s.name,
+        stack: 'S3 + CloudFront',
+        region: s.region,
+        status: s.status,
+        url: `/preview/${s.slug}/`,
+        updatedAt: s.updatedAt,
+      })),
+      ...state.services.map((svc) => ({
+        id: svc.id,
+        kind: 'service' as const,
+        name: svc.name,
+        stack: `App Runner · ${svc.runtime}`,
+        region: svc.region,
+        status: svc.status,
+        url: svc.endpointUrl,
+        updatedAt: svc.updatedAt,
+      })),
+    ].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+
+    const payload: OverviewData = {
+      status,
+      summary: {
+        totalSites: state.sites.length,
+        liveSites: state.sites.filter((s) => s.status === 'live').length,
+        totalServices: state.services.length,
+        runningServices: state.services.filter((s) => s.status === 'running').length,
+        totalBuckets: buckets.length,
+        totalStorageBytes: buckets.reduce((sum, b) => sum + b.totalSizeBytes, 0),
+        mtdSpendUsd: costs.mtdSpendUsd,
+        forecastedSpendUsd: costs.forecastedSpendUsd,
+        budgetCapUsd: costs.budgetCapUsd,
+        idleSavingsUsd,
+        idleCount: idleActive.length,
+      },
+      recentDeployments: recentDeployments.slice(0, 8),
+      activities: state.activities.slice(0, 12),
+      idleResources: state.idleResources,
+    };
+
+    res.json(payload);
+  });
+
+  // ---- Static Sites ----
+  app.get('/api/sites', (_req, res) => {
+    res.json({ sites: store.getState().sites });
+  });
+
+  app.post('/api/sites', (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!name || name.length > 64) {
+      res.status(400).json({ error: 'Site name is required (max 64 characters).' });
+      return;
+    }
+
+    const rawSlug = typeof req.body?.slug === 'string' && req.body.slug.trim() ? req.body.slug : name;
+    const slug = normalizeSlug(rawSlug);
+    if (!isValidBucketOrSlug(slug)) {
+      res.status(400).json({ error: 'Site slug must be 3–60 lowercase letters, numbers, or hyphens.' });
+      return;
+    }
+
+    const existing = store.getState().sites.find((s) => s.slug === slug);
+    if (existing) {
+      res.status(409).json({ error: `A site with slug "${slug}" already exists.` });
+      return;
+    }
+
+    const region = isValidRegion(req.body?.region) ? req.body.region : store.getState().defaultRegion;
+    const sourceType =
+      req.body?.sourceType === 'upload' || req.body?.sourceType === 'git'
+        ? req.body.sourceType
+        : 'template';
+
+    const customDomain = typeof req.body?.customDomain === 'string' ? req.body.customDomain.trim().slice(0, 120) : '';
+    const autoHttps = req.body?.autoHttps !== false;
+
+    let repoUrl: string | undefined;
+    let sourceLabel = 'SaaS Product Landing';
+    let files: { path: string; contentBase64: string }[] = [];
+
+    if (sourceType === 'git') {
+      const candidateUrl = typeof req.body?.repoUrl === 'string' ? req.body.repoUrl.trim() : '';
+      if (!validateSafeHttpsUrl(candidateUrl)) {
+        res.status(400).json({ error: 'Please provide a valid public https:// Git repository URL.' });
+        return;
+      }
+      repoUrl = candidateUrl;
+      sourceLabel = candidateUrl.replace(/^https:\/\//, '');
+      const html = buildTemplateHtml('saas-landing', name, slug);
+      files = [{ path: 'index.html', contentBase64: Buffer.from(html, 'utf-8').toString('base64') }];
+    } else if (sourceType === 'upload') {
+      const incoming = Array.isArray(req.body?.files) ? req.body.files : [];
+      if (incoming.length === 0 || incoming.length > 25) {
+        res.status(400).json({ error: 'Upload between 1 and 25 static files.' });
+        return;
+      }
+      files = incoming
+        .filter(
+          (f: unknown): f is { path: string; contentBase64: string } =>
+            typeof f === 'object' &&
+            f !== null &&
+            typeof (f as { path?: unknown }).path === 'string' &&
+            typeof (f as { contentBase64?: unknown }).contentBase64 === 'string'
+        )
+        .slice(0, 25);
+      sourceLabel = `${files.length} uploaded file${files.length === 1 ? '' : 's'}`;
+    } else {
+      const templateId: 'saas-landing' | 'docs-portal' | 'portfolio' =
+        req.body?.templateId === 'docs-portal' || req.body?.templateId === 'portfolio'
+          ? req.body.templateId
+          : 'saas-landing';
+      const labels = {
+        'saas-landing': 'SaaS Product Landing',
+        'docs-portal': 'Developer Documentation',
+        portfolio: 'Personal Portfolio',
+      };
+      sourceLabel = labels[templateId];
+      const html = buildTemplateHtml(templateId, name, slug);
+      files = [{ path: 'index.html', contentBase64: Buffer.from(html, 'utf-8').toString('base64') }];
+    }
+
+    try {
+      const site = store.createSite({
+        name,
+        slug,
+        region,
+        sourceType,
+        sourceLabel,
+        repoUrl,
+        customDomain,
+        autoHttps,
+        files,
+      });
+      res.status(201).json({ site });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to deploy site.' });
+    }
+  });
+
+  app.post('/api/sites/:id/redeploy', (req, res) => {
+    const note = typeof req.body?.note === 'string' ? req.body.note.slice(0, 140) : '';
+    const files = Array.isArray(req.body?.files) ? req.body.files : undefined;
+    const site = store.redeploySite(req.params.id, note, files);
+    if (!site) {
+      res.status(404).json({ error: 'Static site not found.' });
+      return;
+    }
+    res.json({ site });
+  });
+
+  app.post('/api/sites/:id/rollback', (req, res) => {
+    const version = Number(req.body?.version);
+    if (!Number.isInteger(version) || version < 1) {
+      res.status(400).json({ error: 'Valid revision version is required.' });
+      return;
+    }
+    const site = store.rollbackSite(req.params.id, version);
+    if (!site) {
+      res.status(404).json({ error: 'Site or revision not found.' });
+      return;
+    }
+    res.json({ site });
+  });
+
+  app.post('/api/sites/:id/purge-cache', (req, res) => {
+    const site = store.purgeSiteCache(req.params.id);
+    if (!site) {
+      res.status(404).json({ error: 'Static site not found.' });
+      return;
+    }
+    res.json({ site });
+  });
+
+  app.delete('/api/sites/:id', (req, res) => {
+    const ok = store.deleteSite(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: 'Static site not found.' });
+      return;
+    }
+    res.json({ deleted: true });
+  });
+
+  // Sandboxed live preview of deployed static sites
+  app.get('/preview/:slug', (req, res) => {
+    res.redirect(302, `/preview/${encodeURIComponent(req.params.slug)}/`);
+  });
+
+  app.get('/preview/:slug/*', (req, res) => {
+    const slug = req.params.slug;
+    const relPath = (req.params as Record<string, string>)[0] || 'index.html';
+    const filePath = store.getSiteFilePath(slug, relPath);
+    if (!filePath) {
+      res.status(404).type('text/plain').send('Site preview not found.');
+      return;
+    }
+    // Isolate untrusted uploaded site preview from the control-plane origin
+    res.setHeader('Content-Security-Policy', 'sandbox allow-scripts; default-src \'self\' \'unsafe-inline\' data:;');
+    res.setHeader('Content-Type', guessContentType(filePath));
+    res.sendFile(filePath);
+  });
+
+  // ---- APIs & Containers ----
+  app.get('/api/services', (_req, res) => {
+    res.json({ services: store.getState().services });
+  });
+
+  app.post('/api/services', (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!name || name.length > 64) {
+      res.status(400).json({ error: 'Service name is required (max 64 characters).' });
+      return;
+    }
+
+    const slug = normalizeSlug(name);
+    if (!isValidBucketOrSlug(slug)) {
+      res.status(400).json({ error: 'Service name must produce a valid slug (3+ letters/numbers).' });
+      return;
+    }
+
+    if (store.getState().services.some((s) => s.slug === slug)) {
+      res.status(409).json({ error: `A service named "${name}" already exists.` });
+      return;
+    }
+
+    const sourceType = req.body?.sourceType === 'image' ? 'image' : 'git';
+    const sourceUri = typeof req.body?.sourceUri === 'string' ? req.body.sourceUri.trim() : '';
+    if (!sourceUri || sourceUri.length > 240) {
+      res.status(400).json({ error: 'Container image or Git repository URL is required.' });
+      return;
+    }
+    if (sourceType === 'git' && !validateSafeHttpsUrl(sourceUri)) {
+      res.status(400).json({ error: 'Git source must be a valid public https:// repository URL.' });
+      return;
+    }
+
+    const allowedRuntimes: ContainerService['runtime'][] = [
+      'Node.js 22',
+      'Python 3.12',
+      'Go 1.23',
+      'Docker',
+    ];
+    const runtime: ContainerService['runtime'] = allowedRuntimes.includes(req.body?.runtime)
+      ? req.body.runtime
+      : 'Node.js 22';
+
+    const port = Number(req.body?.port || 8080);
+    if (!Number.isInteger(port) || port < 80 || port > 65535) {
+      res.status(400).json({ error: 'Port must be an integer between 80 and 65535.' });
+      return;
+    }
+
+    const region = isValidRegion(req.body?.region) ? req.body.region : store.getState().defaultRegion;
+    const allowedTiers: ComputeTier[] = ['starter', 'standard', 'scale'];
+    const tier: ComputeTier = allowedTiers.includes(req.body?.tier) ? req.body.tier : 'starter';
+    const scaleToZero = Boolean(req.body?.scaleToZero);
+    const minInstances = scaleToZero ? 0 : Math.max(1, Math.min(5, Number(req.body?.minInstances || 1)));
+    const maxInstances = Math.max(Math.max(1, minInstances), Math.min(10, Number(req.body?.maxInstances || 3)));
+
+    const rawEnv: unknown[] = Array.isArray(req.body?.envVars) ? req.body.envVars : [];
+    const envVars: ServiceEnvVar[] = rawEnv
+      .filter(
+        (e): e is ServiceEnvVar =>
+          typeof e === 'object' &&
+          e !== null &&
+          typeof (e as ServiceEnvVar).key === 'string' &&
+          /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test((e as ServiceEnvVar).key.trim()) &&
+          typeof (e as ServiceEnvVar).value === 'string'
+      )
+      .slice(0, 40)
+      .map((e) => ({
+        key: e.key.trim(),
+        value: e.value.slice(0, 500),
+        secret: Boolean(e.secret),
+      }));
+
+    const service = store.createService({
+      name,
+      slug,
+      sourceType,
+      sourceUri,
+      runtime,
+      port,
+      region,
+      tier,
+      minInstances,
+      maxInstances,
+      scaleToZero,
+      envVars,
+    });
+    res.status(201).json({ service });
+  });
+
+  app.post('/api/services/:id/action', (req, res) => {
+    const action = req.body?.action;
+    if (!['pause', 'start', 'redeploy', 'rollback'].includes(action)) {
+      res.status(400).json({ error: 'Unsupported service action.' });
+      return;
+    }
+    const service = store.performServiceAction(req.params.id, action, {
+      note: typeof req.body?.note === 'string' ? req.body.note.slice(0, 140) : undefined,
+      version: typeof req.body?.version === 'number' ? req.body.version : undefined,
+    });
+    if (!service) {
+      res.status(404).json({ error: 'Service or revision not found.' });
+      return;
+    }
+    res.json({ service });
+  });
+
+  app.put('/api/services/:id/env', (req, res) => {
+    const rawEnv: unknown[] = Array.isArray(req.body?.envVars) ? req.body.envVars : [];
+    const envVars: ServiceEnvVar[] = rawEnv
+      .filter(
+        (e): e is ServiceEnvVar =>
+          typeof e === 'object' &&
+          e !== null &&
+          typeof (e as ServiceEnvVar).key === 'string' &&
+          /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test((e as ServiceEnvVar).key.trim()) &&
+          typeof (e as ServiceEnvVar).value === 'string'
+      )
+      .slice(0, 40)
+      .map((e) => ({
+        key: e.key.trim(),
+        value: e.value.slice(0, 500),
+        secret: Boolean(e.secret),
+      }));
+
+    const service = store.updateServiceEnvVars(req.params.id, envVars);
+    if (!service) {
+      res.status(404).json({ error: 'Service not found.' });
+      return;
+    }
+    res.json({ service });
+  });
+
+  app.delete('/api/services/:id', (req, res) => {
+    const ok = store.deleteService(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: 'Service not found.' });
+      return;
+    }
+    res.json({ deleted: true });
+  });
+
+  // ---- S3 Storage Manager ----
+  app.get('/api/s3/buckets', async (_req, res) => {
+    const state = store.getState();
+    const status = await aws.getStatus(state.defaultRegion);
+    if (status.mode === 'aws-live') {
+      const liveBuckets = await aws.listS3Buckets(status.region);
+      if (liveBuckets) {
+        res.json({ buckets: liveBuckets, mode: 'aws-live' });
+        return;
+      }
+    }
+    res.json({ buckets: store.listLocalBuckets(), mode: 'local-workspace' });
+  });
+
+  app.post('/api/s3/buckets', async (req, res) => {
+    const rawName = typeof req.body?.name === 'string' ? req.body.name : '';
+    const name = normalizeSlug(rawName);
+    if (!isValidBucketOrSlug(name)) {
+      res.status(400).json({ error: 'Bucket name must be 3–63 lowercase letters, numbers, or hyphens.' });
+      return;
+    }
+    const region = isValidRegion(req.body?.region) ? req.body.region : store.getState().defaultRegion;
+    const publicAccess = req.body?.publicAccess === 'public-read' ? 'public-read' : 'private';
+    const corsEnabled = req.body?.corsEnabled !== false;
+
+    const status = await aws.getStatus(region);
+    if (status.mode === 'aws-live') {
+      try {
+        await aws.createS3Bucket(name, region);
+        res.status(201).json({
+          bucket: {
+            name,
+            region,
+            createdAt: new Date().toISOString(),
+            publicAccess,
+            corsEnabled,
+            objectCount: 0,
+            totalSizeBytes: 0,
+            source: 'aws',
+          },
+        });
+        return;
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'AWS S3 bucket creation failed.' });
+        return;
+      }
+    }
+
+    try {
+      const bucket = store.createLocalBucket(name, region, publicAccess, corsEnabled);
+      res.status(201).json({ bucket });
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : 'Bucket creation failed.' });
+    }
+  });
+
+  app.patch('/api/s3/buckets/:bucket/settings', (req, res) => {
+    const bucketName = req.params.bucket;
+    if (!isValidBucketOrSlug(bucketName)) {
+      res.status(400).json({ error: 'Invalid bucket name.' });
+      return;
+    }
+    const publicAccess =
+      req.body?.publicAccess === 'public-read' || req.body?.publicAccess === 'private'
+        ? req.body.publicAccess
+        : undefined;
+    const corsEnabled = typeof req.body?.corsEnabled === 'boolean' ? req.body.corsEnabled : undefined;
+
+    const updated = store.updateLocalBucketSettings(bucketName, { publicAccess, corsEnabled });
+    if (!updated) {
+      res.status(404).json({ error: 'Bucket not found.' });
+      return;
+    }
+    res.json({ bucket: updated });
+  });
+
+  app.delete('/api/s3/buckets/:bucket', async (req, res) => {
+    const bucketName = req.params.bucket;
+    if (!isValidBucketOrSlug(bucketName)) {
+      res.status(400).json({ error: 'Invalid bucket name.' });
+      return;
+    }
+    const status = await aws.getStatus(store.getState().defaultRegion);
+    if (status.mode === 'aws-live') {
+      try {
+        await aws.deleteS3Bucket(bucketName, status.region);
+        res.json({ deleted: true });
+        return;
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete AWS bucket.' });
+        return;
+      }
+    }
+    const ok = store.deleteLocalBucket(bucketName);
+    if (!ok) {
+      res.status(404).json({ error: 'Bucket not found.' });
+      return;
+    }
+    res.json({ deleted: true });
+  });
+
+  app.get('/api/s3/buckets/:bucket/objects', async (req, res) => {
+    const bucketName = req.params.bucket;
+    if (!isValidBucketOrSlug(bucketName)) {
+      res.status(400).json({ error: 'Invalid bucket name.' });
+      return;
+    }
+    const status = await aws.getStatus(store.getState().defaultRegion);
+    if (status.mode === 'aws-live') {
+      const liveObjects = await aws.listS3Objects(bucketName, status.region);
+      if (liveObjects) {
+        res.json({ objects: liveObjects });
+        return;
+      }
+    }
+    res.json({ objects: store.listLocalObjects(bucketName) });
+  });
+
+  app.post('/api/s3/buckets/:bucket/upload', async (req, res) => {
+    const bucketName = req.params.bucket;
+    if (!isValidBucketOrSlug(bucketName)) {
+      res.status(400).json({ error: 'Invalid bucket name.' });
+      return;
+    }
+    const rawKey = typeof req.body?.key === 'string' ? req.body.key : '';
+    const safeKey = sanitizeObjectKey(rawKey);
+    if (!safeKey) {
+      res.status(400).json({ error: 'Invalid file name or object key.' });
+      return;
+    }
+    const contentBase64 = typeof req.body?.contentBase64 === 'string' ? req.body.contentBase64 : '';
+    const buffer = Buffer.from(contentBase64, 'base64');
+    if (buffer.length > 5 * 1024 * 1024) {
+      res.status(413).json({ error: 'File exceeds 5 MB upload limit.' });
+      return;
+    }
+
+    const status = await aws.getStatus(store.getState().defaultRegion);
+    if (status.mode === 'aws-live') {
+      try {
+        await aws.putS3Object(bucketName, safeKey, buffer, status.region);
+        res.status(201).json({
+          object: {
+            key: safeKey,
+            sizeBytes: buffer.length,
+            lastModified: new Date().toISOString(),
+            contentType: guessContentType(safeKey),
+            etag: '-',
+            storageClass: 'STANDARD',
+            isFolder: false,
+          },
+        });
+        return;
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'AWS S3 upload failed.' });
+        return;
+      }
+    }
+
+    try {
+      const object = store.putLocalObject(bucketName, safeKey, buffer);
+      res.status(201).json({ object });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed.' });
+    }
+  });
+
+  app.post('/api/s3/buckets/:bucket/folder', async (req, res) => {
+    const bucketName = req.params.bucket;
+    if (!isValidBucketOrSlug(bucketName)) {
+      res.status(400).json({ error: 'Invalid bucket name.' });
+      return;
+    }
+    const folderName = typeof req.body?.folderName === 'string' ? req.body.folderName.trim() : '';
+    const safeKey = sanitizeObjectKey(folderName.replace(/\/+$/, ''));
+    if (!safeKey) {
+      res.status(400).json({ error: 'Invalid folder name.' });
+      return;
+    }
+
+    const status = await aws.getStatus(store.getState().defaultRegion);
+    if (status.mode === 'aws-live') {
+      try {
+        await aws.putS3Object(bucketName, `${safeKey}/`, Buffer.alloc(0), status.region);
+        res.status(201).json({ folder: `${safeKey}/` });
+        return;
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Folder creation failed.' });
+        return;
+      }
+    }
+
+    try {
+      store.createLocalFolder(bucketName, safeKey);
+      res.status(201).json({ folder: `${safeKey}/` });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Folder creation failed.' });
+    }
+  });
+
+  app.get('/api/s3/buckets/:bucket/download', async (req, res) => {
+    const bucketName = req.params.bucket;
+    const key = typeof req.query.key === 'string' ? req.query.key : '';
+    if (!isValidBucketOrSlug(bucketName)) {
+      res.status(400).json({ error: 'Invalid bucket name.' });
+      return;
+    }
+    const safeKey = sanitizeObjectKey(key);
+    if (!safeKey) {
+      res.status(400).json({ error: 'Invalid object key.' });
+      return;
+    }
+
+    const status = await aws.getStatus(store.getState().defaultRegion);
+    if (status.mode === 'aws-live') {
+      const signed = await aws.createPresignedUrl(bucketName, safeKey, 300, status.region);
+      if (signed) {
+        res.redirect(302, signed);
+        return;
+      }
+    }
+
+    const filePath = store.getLocalObjectPath(bucketName, safeKey);
+    if (!filePath) {
+      res.status(404).json({ error: 'Object not found.' });
+      return;
+    }
+    const filename = path.basename(filePath).replace(/["\r\n]/g, '_');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Type', guessContentType(filePath));
+    res.sendFile(filePath);
+  });
+
+  app.post('/api/s3/buckets/:bucket/presign', async (req, res) => {
+    const bucketName = req.params.bucket;
+    const key = typeof req.body?.key === 'string' ? req.body.key : '';
+    const expiresInSeconds = Math.max(60, Math.min(86400, Number(req.body?.expiresInSeconds || 3600)));
+
+    if (!isValidBucketOrSlug(bucketName)) {
+      res.status(400).json({ error: 'Invalid bucket name.' });
+      return;
+    }
+    const safeKey = sanitizeObjectKey(key);
+    if (!safeKey) {
+      res.status(400).json({ error: 'Invalid object key.' });
+      return;
+    }
+
+    const status = await aws.getStatus(store.getState().defaultRegion);
+    if (status.mode === 'aws-live') {
+      const signed = await aws.createPresignedUrl(bucketName, safeKey, expiresInSeconds, status.region);
+      if (signed) {
+        res.json({ url: signed, expiresInSeconds });
+        return;
+      }
+    }
+
+    const filePath = store.getLocalObjectPath(bucketName, safeKey);
+    if (!filePath) {
+      res.status(404).json({ error: 'Object not found.' });
+      return;
+    }
+
+    const token = signLocalShareToken(bucketName, safeKey, Date.now() + expiresInSeconds * 1000);
+    const origin = `${req.protocol}://${req.get('host')}`;
+    res.json({ url: `${origin}/api/s3/shared/${token}`, expiresInSeconds });
+  });
+
+  app.get('/api/s3/shared/:token', (req, res) => {
+    const verified = verifyLocalShareToken(req.params.token);
+    if (!verified) {
+      res.status(403).type('text/plain').send('Share link expired or invalid.');
+      return;
+    }
+    const filePath = store.getLocalObjectPath(verified.bucket, verified.key);
+    if (!filePath) {
+      res.status(404).type('text/plain').send('Object no longer exists.');
+      return;
+    }
+    const filename = path.basename(filePath).replace(/["\r\n]/g, '_');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Type', guessContentType(filePath));
+    res.sendFile(filePath);
+  });
+
+  app.delete('/api/s3/buckets/:bucket/object', async (req, res) => {
+    const bucketName = req.params.bucket;
+    const key = typeof req.query.key === 'string' ? req.query.key : '';
+    if (!isValidBucketOrSlug(bucketName)) {
+      res.status(400).json({ error: 'Invalid bucket name.' });
+      return;
+    }
+    const safeKey = sanitizeObjectKey(key.replace(/\/+$/, ''));
+    if (!safeKey) {
+      res.status(400).json({ error: 'Invalid object key.' });
+      return;
+    }
+
+    const status = await aws.getStatus(store.getState().defaultRegion);
+    if (status.mode === 'aws-live') {
+      try {
+        await aws.deleteS3Object(bucketName, key, status.region);
+        res.json({ deleted: true });
+        return;
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete AWS object.' });
+        return;
+      }
+    }
+
+    const ok = store.deleteLocalObject(bucketName, key);
+    if (!ok) {
+      res.status(404).json({ error: 'Object not found.' });
+      return;
+    }
+    res.json({ deleted: true });
+  });
+
+  // ---- Costs & Guardrails ----
+  app.get('/api/costs', async (_req, res) => {
+    const localCosts = store.computeLocalCostOverview();
+    const status = await aws.getStatus(store.getState().defaultRegion);
+
+    if (status.mode === 'aws-live') {
+      const liveCost = await aws.getLiveCostSummary();
+      if (liveCost) {
+        const dayCount = Math.max(1, liveCost.dailySeries.length);
+        const now = new Date();
+        const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+        const dailyAvg = Number((liveCost.mtdSpendUsd / dayCount).toFixed(2));
+        res.json({
+          ...localCosts,
+          source: 'aws',
+          mtdSpendUsd: liveCost.mtdSpendUsd,
+          dailyAverageUsd: dailyAvg,
+          forecastedSpendUsd: Number((dailyAvg * daysInMonth).toFixed(2)),
+          dailySeries: liveCost.dailySeries.length > 0 ? liveCost.dailySeries : localCosts.dailySeries,
+        });
+        return;
+      }
+    }
+    res.json(localCosts);
+  });
+
+  app.patch('/api/costs/budget', (req, res) => {
+    const budgetCapUsd = typeof req.body?.budgetCapUsd === 'number' ? req.body.budgetCapUsd : undefined;
+    const alertThresholds = Array.isArray(req.body?.alertThresholds)
+      ? req.body.alertThresholds
+      : undefined;
+    store.updateBudget(budgetCapUsd, alertThresholds);
+    res.json(store.computeLocalCostOverview());
+  });
+
+  app.post('/api/costs/idle/:id/cleanup', (req, res) => {
+    const updated = store.cleanupIdleResource(req.params.id);
+    if (!updated) {
+      res.status(404).json({ error: 'Idle resource not found.' });
+      return;
+    }
+    res.json({ resource: updated, costs: store.computeLocalCostOverview() });
+  });
+
+  app.post('/api/costs/idle/cleanup-all', (_req, res) => {
+    const reclaimedUsd = store.cleanupAllIdleResources();
+    res.json({ reclaimedUsd, costs: store.computeLocalCostOverview() });
+  });
+
+  // ---- Fair-Code Blueprint Export (No lock-in) ----
+  app.get('/api/export/blueprint', (_req, res) => {
+    const state = store.getState();
+    const blueprint = {
+      generator: 'ClearCloud Fair-Code AWS Blueprint',
+      exportedAt: new Date().toISOString(),
+      defaultRegion: state.defaultRegion,
+      resources: {
+        staticSites: state.sites.map((s) => ({
+          name: s.name,
+          s3Bucket: s.bucketName,
+          cloudFrontDistribution: s.distributionId,
+          region: s.region,
+          customDomain: s.customDomain || null,
+          autoHttps: s.autoHttps,
+        })),
+        containerServices: state.services.map((svc) => ({
+          name: svc.name,
+          runtime: svc.runtime,
+          sourceUri: svc.sourceUri,
+          port: svc.port,
+          region: svc.region,
+          tier: svc.tier,
+          scaleToZero: svc.scaleToZero,
+          appRunnerArn: svc.awsResources.appRunnerArn,
+          envKeys: svc.envVars.map((e) => e.key),
+        })),
+        s3Buckets: state.buckets.map((b) => ({
+          name: b.name,
+          region: b.region,
+          publicAccess: b.publicAccess,
+          corsEnabled: b.corsEnabled,
+        })),
+        budgetGuardrail: {
+          monthlyCapUsd: state.budgetCapUsd,
+          alertThresholdsPct: state.alertThresholds.filter((t) => t.enabled).map((t) => t.pct),
+        },
+      },
+    };
+    res.json(blueprint);
+  });
+
+  // ---- Frontend Serving ----
+  if (!IS_PROD) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexHtml = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexHtml)) {
+        res.sendFile(indexHtml);
+      } else {
+        res.status(404).send('Build output not found. Run npm run build first.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`ClearCloud server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();
