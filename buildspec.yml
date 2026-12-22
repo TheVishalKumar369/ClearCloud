@@ -1,0 +1,39 @@
+version: 0.2
+
+env:
+  variables:
+    ECR_REPOSITORY: myclearcloud
+
+phases:
+  pre_build:
+    commands:
+      - set -euo pipefail
+      - AWS_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
+      - AWS_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+      - ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+      - ECR_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}"
+      - IMAGE_TAG="$(echo "${CODEBUILD_RESOLVED_SOURCE_VERSION:-latest}" | cut -c 1-8)"
+      - echo "Logging in to Amazon ECR (${ECR_REGISTRY})..."
+      - aws ecr get-login-password --region "${AWS_REGION}" | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+
+  build:
+    commands:
+      - echo "Building Docker image ${ECR_URI}:${IMAGE_TAG}..."
+      - docker build --platform linux/amd64 -t "${ECR_URI}:${IMAGE_TAG}" -t "${ECR_URI}:latest" .
+
+  post_build:
+    commands:
+      - echo "Pushing Docker images to Amazon ECR..."
+      - docker push "${ECR_URI}:${IMAGE_TAG}"
+      - docker push "${ECR_URI}:latest"
+      - echo "Pushed ${ECR_URI}:${IMAGE_TAG} and ${ECR_URI}:latest"
+      - |
+        if [ -n "${ECS_EXPRESS_SERVICE_ARN:-}" ]; then
+          echo "Triggering zero-downtime update on Amazon ECS Express Mode..."
+          aws ecs update-express-gateway-service \
+            --region "${AWS_REGION}" \
+            --service-arn "${ECS_EXPRESS_SERVICE_ARN}" \
+            --primary-container "{\"image\":\"${ECR_URI}:${IMAGE_TAG}\",\"containerPort\":3000}"
+        else
+          echo "Image is ready in ECR! Once your ECS Express Mode service is created, set ECS_EXPRESS_SERVICE_ARN in CodeBuild for automatic deploys."
+        fi
