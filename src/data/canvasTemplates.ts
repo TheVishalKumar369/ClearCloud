@@ -10,8 +10,8 @@ import {
   RequestScenario,
 } from '../types/canvas';
 
-export const BLOCK_WIDTH = 256;
-export const BLOCK_HEIGHT = 132;
+export const BLOCK_WIDTH = 264;
+export const BLOCK_HEIGHT = 164;
 
 export const AWS_REGIONS: { id: AwsRegion; label: string }[] = [
   { id: 'us-east-1', label: 'N. Virginia' },

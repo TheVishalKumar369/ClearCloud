@@ -73,7 +73,12 @@ export class AwsBridge {
       process.env.AWS_ACCESS_KEY_ID?.trim() && process.env.AWS_SECRET_ACCESS_KEY?.trim()
     );
     const hasProfile = Boolean(process.env.AWS_PROFILE?.trim());
-    return hasKeys || hasProfile;
+    const hasTaskRole = Boolean(
+      process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim() ||
+        process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim() ||
+        process.env.AWS_WEB_IDENTITY_TOKEN_FILE?.trim()
+    );
+    return hasKeys || hasProfile || hasTaskRole;
   }
 
   public getConfiguredRegion(fallback: AwsRegion): AwsRegion {
