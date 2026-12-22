@@ -446,7 +446,7 @@ bash deploy-to-aws.sh`,
       },
       {
         heading: 'Plans: Solo Free, Pro & Team',
-        body: 'Solo Free ($0) includes the Visual Map, Simple Steps, Docker Packs, and Practice stage. Pro unlocks Staging/Production stages, Auto-Sleep rules, and Terraform export. Team adds multi-seat approval workflows.',
+        body: 'Solo Free ($0 forever) includes the Visual Map, Simple Steps, Docker Packs, and Practice stage. Pro (early launch: $3.99/mo yearly or $4.99/mo) unlocks Staging/Production stages, Auto-Sleep rules, and Terraform export. Team (early launch: $11.99/mo yearly or $14.99/mo for 5 seats) adds multi-seat approval workflows.',
       },
       {
         heading: 'Secure Live Billing (Sign-In Required)',

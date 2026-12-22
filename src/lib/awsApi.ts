@@ -1,14 +1,39 @@
 import { AwsRegion } from '../types/canvas';
 import { auth } from './firebase';
 
-async function getFirebaseAuthHeaders(): Promise<Record<string, string> | null> {
+export interface ActiveAwsRoleContext {
+  roleArn: string;
+  externalId: string;
+  region: AwsRegion;
+}
+
+// Held strictly in JS memory per signed-in session; cleared on sign-out.
+let activeAwsRoleContext: ActiveAwsRoleContext | null = null;
+
+export function setActiveAwsRoleContext(ctx: ActiveAwsRoleContext | null): void {
+  activeAwsRoleContext = ctx;
+}
+
+function getAwsRoleContextHeaders(): Record<string, string> {
+  if (!activeAwsRoleContext) return {};
+  return {
+    'X-AWS-Role-Arn': activeAwsRoleContext.roleArn,
+    'X-AWS-External-Id': activeAwsRoleContext.externalId,
+    'X-AWS-Region': activeAwsRoleContext.region,
+  };
+}
+
+async function getFirebaseAuthHeaders(
+  includeContentType = true
+): Promise<Record<string, string> | null> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return null;
   try {
     const token = await user.getIdToken();
     return {
-      'Content-Type': 'application/json',
+      ...(includeContentType ? { 'Content-Type': 'application/json' } : {}),
       Authorization: `Bearer ${token}`,
+      ...getAwsRoleContextHeaders(),
     };
   } catch {
     return null;
@@ -58,7 +83,11 @@ export interface ServerS3Object {
 
 export async function fetchServerStatus(): Promise<ServerAwsStatus | null> {
   try {
-    const res = await fetch('/api/status');
+    const authHeaders = await getFirebaseAuthHeaders(false);
+    const res = await fetch('/api/status', {
+      cache: 'no-store',
+      headers: authHeaders ?? undefined,
+    });
     if (!res.ok) return null;
     return (await res.json()) as ServerAwsStatus;
   } catch {
@@ -82,9 +111,10 @@ export async function updateServerRegion(region: AwsRegion): Promise<void> {
 
 export async function fetchServerCosts(): Promise<ServerCostSummary | null> {
   try {
-    const authHeaders = await getFirebaseAuthHeaders();
+    const authHeaders = await getFirebaseAuthHeaders(false);
     const res = await fetch('/api/costs', {
-      headers: authHeaders ? { Authorization: authHeaders.Authorization } : undefined,
+      cache: 'no-store',
+      headers: authHeaders ?? undefined,
     });
     if (!res.ok) return null;
     return (await res.json()) as ServerCostSummary;
@@ -112,9 +142,10 @@ export async function fetchServerS3Buckets(): Promise<{
   mode: 'aws-live' | 'local-workspace';
 } | null> {
   try {
-    const authHeaders = await getFirebaseAuthHeaders();
+    const authHeaders = await getFirebaseAuthHeaders(false);
     const res = await fetch('/api/s3/buckets', {
-      headers: authHeaders ? { Authorization: authHeaders.Authorization } : undefined,
+      cache: 'no-store',
+      headers: authHeaders ?? undefined,
     });
     if (!res.ok) return null;
     return (await res.json()) as {
@@ -154,9 +185,10 @@ export async function fetchServerS3Objects(
   bucketName: string
 ): Promise<ServerS3Object[] | null> {
   try {
-    const authHeaders = await getFirebaseAuthHeaders();
+    const authHeaders = await getFirebaseAuthHeaders(false);
     const res = await fetch(`/api/s3/buckets/${encodeURIComponent(bucketName)}/objects`, {
-      headers: authHeaders ? { Authorization: authHeaders.Authorization } : undefined,
+      cache: 'no-store',
+      headers: authHeaders ?? undefined,
     });
     if (!res.ok) return null;
     const data = (await res.json()) as { objects: ServerS3Object[] };
@@ -189,12 +221,12 @@ export async function deleteServerS3Object(
   bucketName: string,
   key: string
 ): Promise<boolean> {
-  const headers = await getFirebaseAuthHeaders();
+  const headers = await getFirebaseAuthHeaders(false);
   if (!headers) return false;
   try {
     const res = await fetch(
       `/api/s3/buckets/${encodeURIComponent(bucketName)}/object?key=${encodeURIComponent(key)}`,
-      { method: 'DELETE', headers: { Authorization: headers.Authorization } }
+      { method: 'DELETE', headers }
     );
     return res.ok;
   } catch {
@@ -256,7 +288,11 @@ export interface ServerLicenseStatus {
 
 export async function fetchServerLicenseStatus(): Promise<ServerLicenseStatus | null> {
   try {
-    const res = await fetch('/api/license/status');
+    const authHeaders = await getFirebaseAuthHeaders(false);
+    const res = await fetch('/api/license/status', {
+      cache: 'no-store',
+      headers: authHeaders ?? undefined,
+    });
     if (!res.ok) return null;
     return (await res.json()) as ServerLicenseStatus;
   } catch {
@@ -301,7 +337,11 @@ export interface BillingStatus {
 
 export async function fetchBillingStatus(): Promise<BillingStatus | null> {
   try {
-    const res = await fetch('/api/billing/status');
+    const authHeaders = await getFirebaseAuthHeaders(false);
+    const res = await fetch('/api/billing/status', {
+      cache: 'no-store',
+      headers: authHeaders ?? undefined,
+    });
     if (!res.ok) return null;
     return (await res.json()) as BillingStatus;
   } catch {

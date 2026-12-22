@@ -4,7 +4,7 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { AwsBridge } from './server/awsBridge.ts';
+import { AssumedAwsContext, AwsBridge } from './server/awsBridge.ts';
 import {
   buildCloudFormationBundle,
   isValidAccessMode,
@@ -16,16 +16,18 @@ import { DodoPaymentsService } from './server/dodoPayments.ts';
 import { verifyFirebaseIdToken } from './server/firebaseAuth.ts';
 import { LicenseManager } from './server/licenseManager.ts';
 import {
+  buildGuestPracticeCostOverview,
   buildTemplateHtml,
   guessContentType,
   isValidBucketOrSlug,
   isValidRegion,
+  isValidTenantId,
   normalizeSlug,
   sanitizeObjectKey,
   validateSafeHttpsUrl,
-  WorkspaceStore,
+  WorkspaceStoreManager,
 } from './server/workspaceStore.ts';
-import type { ComputeTier, ContainerService, OverviewData, ServiceEnvVar } from './src/types.ts';
+import type { AwsRegion, ComputeTier, ContainerService, OverviewData, ServiceEnvVar } from './src/types.ts';
 
 dotenv.config();
 
@@ -35,18 +37,18 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 // Ephemeral in-memory HMAC key for local presigned download links
 const SHARE_LINK_SECRET = crypto.randomBytes(32);
 
-const store = new WorkspaceStore();
+const storeManager = new WorkspaceStoreManager();
 const aws = new AwsBridge();
 const licenseManager = new LicenseManager();
 const dodoPayments = new DodoPaymentsService();
 
-function signLocalShareToken(bucket: string, key: string, expiresAtMs: number): string {
-  const payload = Buffer.from(JSON.stringify({ bucket, key, exp: expiresAtMs })).toString('base64url');
+function signLocalShareToken(uid: string, bucket: string, key: string, expiresAtMs: number): string {
+  const payload = Buffer.from(JSON.stringify({ uid, bucket, key, exp: expiresAtMs })).toString('base64url');
   const sig = crypto.createHmac('sha256', SHARE_LINK_SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-function verifyLocalShareToken(token: string): { bucket: string; key: string } | null {
+function verifyLocalShareToken(token: string): { uid: string; bucket: string; key: string } | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
@@ -57,15 +59,17 @@ function verifyLocalShareToken(token: string): { bucket: string; key: string } |
 
   try {
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
+      uid: string;
       bucket: string;
       key: string;
       exp: number;
     };
     if (Date.now() > decoded.exp) return null;
+    if (!isValidTenantId(decoded.uid)) return null;
     if (!isValidBucketOrSlug(decoded.bucket)) return null;
     const safeKey = sanitizeObjectKey(decoded.key);
     if (!safeKey) return null;
-    return { bucket: decoded.bucket, key: safeKey };
+    return { uid: decoded.uid, bucket: decoded.bucket, key: safeKey };
   } catch {
     return null;
   }
@@ -105,16 +109,59 @@ async function startServer(): Promise<void> {
     return authResult.user;
   };
 
-  const hasVerifiedAuth = async (req: express.Request): Promise<boolean> => {
-    if (!req.headers.authorization) return false;
+  const getVerifiedUser = async (
+    req: express.Request
+  ): Promise<{ uid: string; email: string; name?: string } | null> => {
+    if (!req.headers.authorization) return null;
     const authResult = await verifyFirebaseIdToken(req.headers.authorization);
-    return authResult.ok;
+    return authResult.ok ? authResult.user : null;
   };
 
-  app.use((_req, res, next) => {
+  /**
+   * Resolves a verified per-user cross-account AWS STS context from request headers.
+   * Returns null unless the caller has a verified Firebase token AND provided a valid
+   * IAM Role ARN + External ID. Never falls back to the host server's own AWS account.
+   */
+  const resolveUserAwsContext = (
+    req: express.Request,
+    user: { uid: string; email: string; name?: string } | null,
+    fallbackRegion: AwsRegion
+  ): AssumedAwsContext | null => {
+    if (!user) return null;
+    const rawRoleArn =
+      typeof req.headers['x-aws-role-arn'] === 'string'
+        ? req.headers['x-aws-role-arn'].trim()
+        : '';
+    const rawExternalId =
+      typeof req.headers['x-aws-external-id'] === 'string'
+        ? req.headers['x-aws-external-id'].trim()
+        : '';
+    const rawRegion =
+      typeof req.headers['x-aws-region'] === 'string'
+        ? req.headers['x-aws-region'].trim()
+        : '';
+
+    if (!isValidIamRoleArn(rawRoleArn) || !isValidExternalId(rawExternalId)) {
+      return null;
+    }
+
+    return {
+      uid: user.uid,
+      roleArn: rawRoleArn,
+      externalId: rawExternalId,
+      region: isValidRegion(rawRegion) ? rawRegion : fallbackRegion,
+    };
+  };
+
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Vary', 'Authorization');
+    }
     next();
   });
 
@@ -156,9 +203,13 @@ async function startServer(): Promise<void> {
   app.use(express.json({ limit: '8mb' }));
 
   // ---- Workspace & AWS Status ----
-  app.get('/api/status', async (_req, res) => {
-    const state = store.getState();
-    const status = await aws.getStatus(state.defaultRegion);
+  app.get('/api/status', async (req, res) => {
+    const user = await getVerifiedUser(req);
+    const defaultRegion = user
+      ? storeManager.getForUser(user.uid).getState().defaultRegion
+      : 'us-east-1';
+    const awsCtx = resolveUserAwsContext(req, user, defaultRegion);
+    const status = await aws.getStatus(defaultRegion, awsCtx);
     res.json(status);
   });
 
@@ -170,13 +221,14 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Invalid AWS region.' });
       return;
     }
-    store.setDefaultRegion(region);
+    storeManager.getForUser(user.uid).setDefaultRegion(region);
     res.json({ region });
   });
 
-  // ---- Fair-Code Commercial License Verification ----
-  app.get('/api/license/status', (_req, res) => {
-    res.json(licenseManager.getStatus());
+  // ---- Fair-Code Commercial License Verification (Strictly Per-Account) ----
+  app.get('/api/license/status', async (req, res) => {
+    const user = await getVerifiedUser(req);
+    res.json(licenseManager.getStatusForEmail(user?.email ?? null));
   });
 
   app.post('/api/license/activate', async (req, res) => {
@@ -186,7 +238,7 @@ async function startServer(): Promise<void> {
       return;
     }
     const rawKey = typeof req.body?.licenseKey === 'string' ? req.body.licenseKey : '';
-    const result = licenseManager.activateKey(rawKey);
+    const result = licenseManager.activateKeyForEmail(rawKey, authResult.user.email);
     if (!result.ok) {
       res.status(400).json({ error: result.error, status: result.status });
       return;
@@ -194,8 +246,9 @@ async function startServer(): Promise<void> {
     res.json({ status: result.status });
   });
 
-  // ---- Dodo Payments Billing (Merchant of Record — Nepal-friendly global checkout) ----
-  app.get('/api/billing/status', (_req, res) => {
+  // ---- Dodo Payments Billing (Strictly Per-Account) ----
+  app.get('/api/billing/status', async (req, res) => {
+    const user = await getVerifiedUser(req);
     const dodo = dodoPayments.getStatus();
     const checkoutAvailable =
       dodo.configured &&
@@ -208,7 +261,7 @@ async function startServer(): Promise<void> {
       provider: 'dodo_payments',
       checkoutAvailable,
       availableProducts: dodo.availableProducts,
-      license: licenseManager.getStatus(),
+      license: licenseManager.getStatusForEmail(user?.email ?? null),
     });
   });
 
@@ -276,7 +329,7 @@ async function startServer(): Promise<void> {
         verified: false,
         pending: Boolean(verified.pending),
         error: verified.error,
-        license: licenseManager.getStatus(),
+        license: licenseManager.getStatusForEmail(authResult.user.email),
       });
       return;
     }
@@ -285,7 +338,7 @@ async function startServer(): Promise<void> {
       verified: true,
       tier: verified.tier,
       email: verified.email,
-      license: licenseManager.getStatus(),
+      license: licenseManager.getStatusForEmail(authResult.user.email),
     });
   });
 
@@ -301,7 +354,7 @@ async function startServer(): Promise<void> {
       res.status(404).json({
         verified: false,
         error: restored.error,
-        license: licenseManager.getStatus(),
+        license: licenseManager.getStatusForEmail(authResult.user.email),
       });
       return;
     }
@@ -310,7 +363,7 @@ async function startServer(): Promise<void> {
       verified: true,
       tier: restored.tier,
       email: restored.email,
-      license: licenseManager.getStatus(),
+      license: licenseManager.getStatusForEmail(authResult.user.email),
     });
   });
 
@@ -368,9 +421,7 @@ async function startServer(): Promise<void> {
 
   // ---- 1-Click AWS CloudFormation Cross-Account IAM Role Onboarding ----
   app.get('/api/aws/cloudformation/template', (req, res) => {
-    const region = isValidRegion(req.query.region)
-      ? req.query.region
-      : store.getState().defaultRegion;
+    const region = isValidRegion(req.query.region) ? req.query.region : 'us-east-1';
     const providedExtId =
       typeof req.query.externalId === 'string' ? req.query.externalId : undefined;
     const accessMode = isValidAccessMode(req.query.mode) ? req.query.mode : 'read-only';
@@ -395,7 +446,7 @@ async function startServer(): Promise<void> {
     const externalId = typeof req.body?.externalId === 'string' ? req.body.externalId.trim() : '';
     const region = isValidRegion(req.body?.region)
       ? req.body.region
-      : store.getState().defaultRegion;
+      : storeManager.getForUser(user.uid).getState().defaultRegion;
 
     if (!isValidIamRoleArn(roleArn)) {
       res.status(400).json({
@@ -549,7 +600,8 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'App Box name must be 3–60 letters, numbers, or hyphens.' });
       return;
     }
-    const region = isValidRegion(req.body?.region) ? req.body.region : store.getState().defaultRegion;
+    const userStore = storeManager.getForUser(authResult.user.uid);
+    const region = isValidRegion(req.body?.region) ? req.body.region : userStore.getState().defaultRegion;
     const rawPort = Number(req.body?.port || 3000);
     const port =
       Number.isInteger(rawPort) && (rawPort === 80 || rawPort === 443 || (rawPort >= 1024 && rawPort <= 65535))
@@ -573,14 +625,18 @@ async function startServer(): Promise<void> {
       }
     }
 
-    const result = await aws.deployAppBoxToAws({
-      slug,
-      region,
-      port,
-      sizeTier,
-      exposePublicUrl,
-      envVars,
-    });
+    const awsCtx = resolveUserAwsContext(req, authResult.user, region);
+    const result = await aws.deployAppBoxToAws(
+      {
+        slug,
+        region,
+        port,
+        sizeTier,
+        exposePublicUrl,
+        envVars,
+      },
+      awsCtx
+    );
     res.json(result);
   });
 
@@ -592,12 +648,15 @@ async function startServer(): Promise<void> {
     }
     const action = req.body?.action === 'pause' ? 'pause' : req.body?.action === 'resume' ? 'resume' : null;
     const serviceArn = typeof req.body?.serviceArn === 'string' ? req.body.serviceArn.trim() : '';
-    const region = isValidRegion(req.body?.region) ? req.body.region : store.getState().defaultRegion;
+    const region = isValidRegion(req.body?.region)
+      ? req.body.region
+      : storeManager.getForUser(authResult.user.uid).getState().defaultRegion;
     if (!action || !serviceArn) {
       res.status(400).json({ error: 'Missing App Box power action or AWS service reference.' });
       return;
     }
-    const result = await aws.toggleAppBoxPowerOnAws(action, serviceArn, region);
+    const awsCtx = resolveUserAwsContext(req, authResult.user, region);
+    const result = await aws.toggleAppBoxPowerOnAws(action, serviceArn, region, awsCtx);
     if (!result.ok) {
       res.status(400).json(result);
       return;
@@ -605,14 +664,17 @@ async function startServer(): Promise<void> {
     res.json(result);
   });
 
-  // ---- Overview ----
+  // ---- Overview (Strictly Per-Account) ----
   app.get('/api/overview', async (req, res) => {
-    const state = store.getState();
-    const status = await aws.getStatus(state.defaultRegion);
-    const canReadLiveAws = status.mode === 'aws-live' && (await hasVerifiedAuth(req));
-    const liveBuckets = canReadLiveAws ? await aws.listS3Buckets(status.region) : null;
-    const buckets = liveBuckets ?? store.listLocalBuckets();
-    const costs = store.computeLocalCostOverview();
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const userStore = storeManager.getForUser(user.uid);
+    const state = userStore.getState();
+    const awsCtx = resolveUserAwsContext(req, user, state.defaultRegion);
+    const status = await aws.getStatus(state.defaultRegion, awsCtx);
+    const liveBuckets = status.mode === 'aws-live' ? await aws.listS3Buckets(awsCtx) : null;
+    const buckets = liveBuckets ?? userStore.listLocalBuckets();
+    const costs = userStore.computeLocalCostOverview();
 
     const idleActive = state.idleResources.filter((r) => r.status === 'idle');
     const idleSavingsUsd = Number(
@@ -665,14 +727,17 @@ async function startServer(): Promise<void> {
     res.json(payload);
   });
 
-  // ---- Static Sites ----
-  app.get('/api/sites', (_req, res) => {
-    res.json({ sites: store.getState().sites });
+  // ---- Static Sites (Strictly Per-Account) ----
+  app.get('/api/sites', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    res.json({ sites: storeManager.getForUser(user.uid).getState().sites });
   });
 
   app.post('/api/sites', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
+    const userStore = storeManager.getForUser(user.uid);
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!name || name.length > 64) {
       res.status(400).json({ error: 'Site name is required (max 64 characters).' });
@@ -686,13 +751,13 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const existing = store.getState().sites.find((s) => s.slug === slug);
+    const existing = userStore.getState().sites.find((s) => s.slug === slug);
     if (existing) {
       res.status(409).json({ error: `A site with slug "${slug}" already exists.` });
       return;
     }
 
-    const region = isValidRegion(req.body?.region) ? req.body.region : store.getState().defaultRegion;
+    const region = isValidRegion(req.body?.region) ? req.body.region : userStore.getState().defaultRegion;
     const sourceType =
       req.body?.sourceType === 'upload' || req.body?.sourceType === 'git'
         ? req.body.sourceType
@@ -747,7 +812,7 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      const site = store.createSite({
+      const site = userStore.createSite({
         name,
         slug,
         region,
@@ -769,7 +834,7 @@ async function startServer(): Promise<void> {
     if (!user) return;
     const note = typeof req.body?.note === 'string' ? req.body.note.slice(0, 140) : '';
     const files = Array.isArray(req.body?.files) ? req.body.files : undefined;
-    const site = store.redeploySite(req.params.id, note, files);
+    const site = storeManager.getForUser(user.uid).redeploySite(req.params.id, note, files);
     if (!site) {
       res.status(404).json({ error: 'Static site not found.' });
       return;
@@ -785,7 +850,7 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Valid revision version is required.' });
       return;
     }
-    const site = store.rollbackSite(req.params.id, version);
+    const site = storeManager.getForUser(user.uid).rollbackSite(req.params.id, version);
     if (!site) {
       res.status(404).json({ error: 'Site or revision not found.' });
       return;
@@ -796,7 +861,7 @@ async function startServer(): Promise<void> {
   app.post('/api/sites/:id/purge-cache', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
-    const site = store.purgeSiteCache(req.params.id);
+    const site = storeManager.getForUser(user.uid).purgeSiteCache(req.params.id);
     if (!site) {
       res.status(404).json({ error: 'Static site not found.' });
       return;
@@ -807,7 +872,7 @@ async function startServer(): Promise<void> {
   app.delete('/api/sites/:id', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
-    const ok = store.deleteSite(req.params.id);
+    const ok = storeManager.getForUser(user.uid).deleteSite(req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Static site not found.' });
       return;
@@ -815,15 +880,17 @@ async function startServer(): Promise<void> {
     res.json({ deleted: true });
   });
 
-  // Sandboxed live preview of deployed static sites
+  // Sandboxed live preview of deployed static sites (Owner-Isolated)
   app.get('/preview/:slug', (req, res) => {
     res.redirect(302, `/preview/${encodeURIComponent(req.params.slug)}/`);
   });
 
-  app.get('/preview/:slug/*', (req, res) => {
+  app.get('/preview/:slug/*', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const slug = req.params.slug;
     const relPath = (req.params as Record<string, string>)[0] || 'index.html';
-    const filePath = store.getSiteFilePath(slug, relPath);
+    const filePath = storeManager.getForUser(user.uid).getSiteFilePath(slug, relPath);
     if (!filePath) {
       res.status(404).type('text/plain').send('Site preview not found.');
       return;
@@ -834,14 +901,17 @@ async function startServer(): Promise<void> {
     res.sendFile(filePath);
   });
 
-  // ---- APIs & Containers ----
-  app.get('/api/services', (_req, res) => {
-    res.json({ services: store.getState().services });
+  // ---- APIs & Containers (Strictly Per-Account) ----
+  app.get('/api/services', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    res.json({ services: storeManager.getForUser(user.uid).getState().services });
   });
 
   app.post('/api/services', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
+    const userStore = storeManager.getForUser(user.uid);
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!name || name.length > 64) {
       res.status(400).json({ error: 'Service name is required (max 64 characters).' });
@@ -854,7 +924,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    if (store.getState().services.some((s) => s.slug === slug)) {
+    if (userStore.getState().services.some((s) => s.slug === slug)) {
       res.status(409).json({ error: `A service named "${name}" already exists.` });
       return;
     }
@@ -886,7 +956,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const region = isValidRegion(req.body?.region) ? req.body.region : store.getState().defaultRegion;
+    const region = isValidRegion(req.body?.region) ? req.body.region : userStore.getState().defaultRegion;
     const allowedTiers: ComputeTier[] = ['starter', 'standard', 'scale'];
     const tier: ComputeTier = allowedTiers.includes(req.body?.tier) ? req.body.tier : 'starter';
     const scaleToZero = Boolean(req.body?.scaleToZero);
@@ -910,7 +980,7 @@ async function startServer(): Promise<void> {
         secret: Boolean(e.secret),
       }));
 
-    const service = store.createService({
+    const service = userStore.createService({
       name,
       slug,
       sourceType,
@@ -935,7 +1005,7 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Unsupported service action.' });
       return;
     }
-    const service = store.performServiceAction(req.params.id, action, {
+    const service = storeManager.getForUser(user.uid).performServiceAction(req.params.id, action, {
       note: typeof req.body?.note === 'string' ? req.body.note.slice(0, 140) : undefined,
       version: typeof req.body?.version === 'number' ? req.body.version : undefined,
     });
@@ -966,7 +1036,7 @@ async function startServer(): Promise<void> {
         secret: Boolean(e.secret),
       }));
 
-    const service = store.updateServiceEnvVars(req.params.id, envVars);
+    const service = storeManager.getForUser(user.uid).updateServiceEnvVars(req.params.id, envVars);
     if (!service) {
       res.status(404).json({ error: 'Service not found.' });
       return;
@@ -977,7 +1047,7 @@ async function startServer(): Promise<void> {
   app.delete('/api/services/:id', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
-    const ok = store.deleteService(req.params.id);
+    const ok = storeManager.getForUser(user.uid).deleteService(req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Service not found.' });
       return;
@@ -985,50 +1055,58 @@ async function startServer(): Promise<void> {
     res.json({ deleted: true });
   });
 
-  // ---- S3 Storage Manager ----
+  // ---- S3 Storage Manager (Strictly Per-Account) ----
   app.get('/api/s3/buckets', async (req, res) => {
-    const state = store.getState();
-    const status = await aws.getStatus(state.defaultRegion);
-    if (status.mode === 'aws-live' && (await hasVerifiedAuth(req))) {
-      const liveBuckets = await aws.listS3Buckets(status.region);
+    const user = await getVerifiedUser(req);
+    if (!user) {
+      res.json({ buckets: [], mode: 'local-workspace' });
+      return;
+    }
+    const userStore = storeManager.getForUser(user.uid);
+    const awsCtx = resolveUserAwsContext(req, user, userStore.getState().defaultRegion);
+    if (awsCtx) {
+      const liveBuckets = await aws.listS3Buckets(awsCtx);
       if (liveBuckets) {
         res.json({ buckets: liveBuckets, mode: 'aws-live' });
         return;
       }
     }
-    res.json({ buckets: store.listLocalBuckets(), mode: 'local-workspace' });
+    res.json({ buckets: userStore.listLocalBuckets(), mode: 'local-workspace' });
   });
 
   app.post('/api/s3/buckets', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
+    const userStore = storeManager.getForUser(user.uid);
     const rawName = typeof req.body?.name === 'string' ? req.body.name : '';
     const name = normalizeSlug(rawName);
     if (!isValidBucketOrSlug(name)) {
       res.status(400).json({ error: 'Bucket name must be 3–63 lowercase letters, numbers, or hyphens.' });
       return;
     }
-    const region = isValidRegion(req.body?.region) ? req.body.region : store.getState().defaultRegion;
+    const region = isValidRegion(req.body?.region) ? req.body.region : userStore.getState().defaultRegion;
     const publicAccess = req.body?.publicAccess === 'public-read' ? 'public-read' : 'private';
     const corsEnabled = req.body?.corsEnabled !== false;
 
-    const status = await aws.getStatus(region);
-    if (status.mode === 'aws-live') {
+    const awsCtx = resolveUserAwsContext(req, user, region);
+    if (awsCtx) {
       try {
-        await aws.createS3Bucket(name, region);
-        res.status(201).json({
-          bucket: {
-            name,
-            region,
-            createdAt: new Date().toISOString(),
-            publicAccess,
-            corsEnabled,
-            objectCount: 0,
-            totalSizeBytes: 0,
-            source: 'aws',
-          },
-        });
-        return;
+        const created = await aws.createS3Bucket(name, region, awsCtx);
+        if (created) {
+          res.status(201).json({
+            bucket: {
+              name,
+              region,
+              createdAt: new Date().toISOString(),
+              publicAccess,
+              corsEnabled,
+              objectCount: 0,
+              totalSizeBytes: 0,
+              source: 'aws',
+            },
+          });
+          return;
+        }
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'AWS S3 bucket creation failed.' });
         return;
@@ -1036,7 +1114,7 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      const bucket = store.createLocalBucket(name, region, publicAccess, corsEnabled);
+      const bucket = userStore.createLocalBucket(name, region, publicAccess, corsEnabled);
       res.status(201).json({ bucket });
     } catch (err) {
       res.status(409).json({ error: err instanceof Error ? err.message : 'Bucket creation failed.' });
@@ -1057,7 +1135,9 @@ async function startServer(): Promise<void> {
         : undefined;
     const corsEnabled = typeof req.body?.corsEnabled === 'boolean' ? req.body.corsEnabled : undefined;
 
-    const updated = store.updateLocalBucketSettings(bucketName, { publicAccess, corsEnabled });
+    const updated = storeManager
+      .getForUser(user.uid)
+      .updateLocalBucketSettings(bucketName, { publicAccess, corsEnabled });
     if (!updated) {
       res.status(404).json({ error: 'Bucket not found.' });
       return;
@@ -1068,23 +1148,26 @@ async function startServer(): Promise<void> {
   app.delete('/api/s3/buckets/:bucket', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
+    const userStore = storeManager.getForUser(user.uid);
     const bucketName = req.params.bucket;
     if (!isValidBucketOrSlug(bucketName)) {
       res.status(400).json({ error: 'Invalid bucket name.' });
       return;
     }
-    const status = await aws.getStatus(store.getState().defaultRegion);
-    if (status.mode === 'aws-live') {
+    const awsCtx = resolveUserAwsContext(req, user, userStore.getState().defaultRegion);
+    if (awsCtx) {
       try {
-        await aws.deleteS3Bucket(bucketName, status.region);
-        res.json({ deleted: true });
-        return;
+        const deleted = await aws.deleteS3Bucket(bucketName, awsCtx);
+        if (deleted) {
+          res.json({ deleted: true });
+          return;
+        }
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete AWS bucket.' });
         return;
       }
     }
-    const ok = store.deleteLocalBucket(bucketName);
+    const ok = userStore.deleteLocalBucket(bucketName);
     if (!ok) {
       res.status(404).json({ error: 'Bucket not found.' });
       return;
@@ -1098,20 +1181,27 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Invalid bucket name.' });
       return;
     }
-    const status = await aws.getStatus(store.getState().defaultRegion);
-    if (status.mode === 'aws-live' && (await hasVerifiedAuth(req))) {
-      const liveObjects = await aws.listS3Objects(bucketName, status.region);
+    const user = await getVerifiedUser(req);
+    if (!user) {
+      res.json({ objects: [] });
+      return;
+    }
+    const userStore = storeManager.getForUser(user.uid);
+    const awsCtx = resolveUserAwsContext(req, user, userStore.getState().defaultRegion);
+    if (awsCtx) {
+      const liveObjects = await aws.listS3Objects(bucketName, awsCtx);
       if (liveObjects) {
         res.json({ objects: liveObjects });
         return;
       }
     }
-    res.json({ objects: store.listLocalObjects(bucketName) });
+    res.json({ objects: userStore.listLocalObjects(bucketName) });
   });
 
   app.post('/api/s3/buckets/:bucket/upload', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
+    const userStore = storeManager.getForUser(user.uid);
     const bucketName = req.params.bucket;
     if (!isValidBucketOrSlug(bucketName)) {
       res.status(400).json({ error: 'Invalid bucket name.' });
@@ -1130,22 +1220,24 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const status = await aws.getStatus(store.getState().defaultRegion);
-    if (status.mode === 'aws-live') {
+    const awsCtx = resolveUserAwsContext(req, user, userStore.getState().defaultRegion);
+    if (awsCtx) {
       try {
-        await aws.putS3Object(bucketName, safeKey, buffer, status.region);
-        res.status(201).json({
-          object: {
-            key: safeKey,
-            sizeBytes: buffer.length,
-            lastModified: new Date().toISOString(),
-            contentType: guessContentType(safeKey),
-            etag: '-',
-            storageClass: 'STANDARD',
-            isFolder: false,
-          },
-        });
-        return;
+        const uploaded = await aws.putS3Object(bucketName, safeKey, buffer, awsCtx);
+        if (uploaded) {
+          res.status(201).json({
+            object: {
+              key: safeKey,
+              sizeBytes: buffer.length,
+              lastModified: new Date().toISOString(),
+              contentType: guessContentType(safeKey),
+              etag: '-',
+              storageClass: 'STANDARD',
+              isFolder: false,
+            },
+          });
+          return;
+        }
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'AWS S3 upload failed.' });
         return;
@@ -1153,7 +1245,7 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      const object = store.putLocalObject(bucketName, safeKey, buffer);
+      const object = userStore.putLocalObject(bucketName, safeKey, buffer);
       res.status(201).json({ object });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed.' });
@@ -1163,6 +1255,7 @@ async function startServer(): Promise<void> {
   app.post('/api/s3/buckets/:bucket/folder', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
+    const userStore = storeManager.getForUser(user.uid);
     const bucketName = req.params.bucket;
     if (!isValidBucketOrSlug(bucketName)) {
       res.status(400).json({ error: 'Invalid bucket name.' });
@@ -1175,12 +1268,14 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const status = await aws.getStatus(store.getState().defaultRegion);
-    if (status.mode === 'aws-live') {
+    const awsCtx = resolveUserAwsContext(req, user, userStore.getState().defaultRegion);
+    if (awsCtx) {
       try {
-        await aws.putS3Object(bucketName, `${safeKey}/`, Buffer.alloc(0), status.region);
-        res.status(201).json({ folder: `${safeKey}/` });
-        return;
+        const uploaded = await aws.putS3Object(bucketName, `${safeKey}/`, Buffer.alloc(0), awsCtx);
+        if (uploaded) {
+          res.status(201).json({ folder: `${safeKey}/` });
+          return;
+        }
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Folder creation failed.' });
         return;
@@ -1188,7 +1283,7 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      store.createLocalFolder(bucketName, safeKey);
+      userStore.createLocalFolder(bucketName, safeKey);
       res.status(201).json({ folder: `${safeKey}/` });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Folder creation failed.' });
@@ -1198,6 +1293,7 @@ async function startServer(): Promise<void> {
   app.get('/api/s3/buckets/:bucket/download', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
+    const userStore = storeManager.getForUser(user.uid);
     const bucketName = req.params.bucket;
     const key = typeof req.query.key === 'string' ? req.query.key : '';
     if (!isValidBucketOrSlug(bucketName)) {
@@ -1210,16 +1306,16 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const status = await aws.getStatus(store.getState().defaultRegion);
-    if (status.mode === 'aws-live') {
-      const signed = await aws.createPresignedUrl(bucketName, safeKey, 300, status.region);
+    const awsCtx = resolveUserAwsContext(req, user, userStore.getState().defaultRegion);
+    if (awsCtx) {
+      const signed = await aws.createPresignedUrl(bucketName, safeKey, 300, awsCtx);
       if (signed) {
         res.redirect(302, signed);
         return;
       }
     }
 
-    const filePath = store.getLocalObjectPath(bucketName, safeKey);
+    const filePath = userStore.getLocalObjectPath(bucketName, safeKey);
     if (!filePath) {
       res.status(404).json({ error: 'Object not found.' });
       return;
@@ -1234,6 +1330,7 @@ async function startServer(): Promise<void> {
   app.post('/api/s3/buckets/:bucket/presign', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
+    const userStore = storeManager.getForUser(user.uid);
     const bucketName = req.params.bucket;
     const key = typeof req.body?.key === 'string' ? req.body.key : '';
     const expiresInSeconds = Math.max(60, Math.min(86400, Number(req.body?.expiresInSeconds || 3600)));
@@ -1248,22 +1345,22 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const status = await aws.getStatus(store.getState().defaultRegion);
-    if (status.mode === 'aws-live') {
-      const signed = await aws.createPresignedUrl(bucketName, safeKey, expiresInSeconds, status.region);
+    const awsCtx = resolveUserAwsContext(req, user, userStore.getState().defaultRegion);
+    if (awsCtx) {
+      const signed = await aws.createPresignedUrl(bucketName, safeKey, expiresInSeconds, awsCtx);
       if (signed) {
         res.json({ url: signed, expiresInSeconds });
         return;
       }
     }
 
-    const filePath = store.getLocalObjectPath(bucketName, safeKey);
+    const filePath = userStore.getLocalObjectPath(bucketName, safeKey);
     if (!filePath) {
       res.status(404).json({ error: 'Object not found.' });
       return;
     }
 
-    const token = signLocalShareToken(bucketName, safeKey, Date.now() + expiresInSeconds * 1000);
+    const token = signLocalShareToken(user.uid, bucketName, safeKey, Date.now() + expiresInSeconds * 1000);
     const origin = resolvePublicBaseUrl(req);
     res.json({ url: `${origin}/api/s3/shared/${token}`, expiresInSeconds });
   });
@@ -1274,7 +1371,7 @@ async function startServer(): Promise<void> {
       res.status(403).type('text/plain').send('Share link expired or invalid.');
       return;
     }
-    const filePath = store.getLocalObjectPath(verified.bucket, verified.key);
+    const filePath = storeManager.getForUser(verified.uid).getLocalObjectPath(verified.bucket, verified.key);
     if (!filePath) {
       res.status(404).type('text/plain').send('Object no longer exists.');
       return;
@@ -1289,6 +1386,7 @@ async function startServer(): Promise<void> {
   app.delete('/api/s3/buckets/:bucket/object', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
+    const userStore = storeManager.getForUser(user.uid);
     const bucketName = req.params.bucket;
     const key = typeof req.query.key === 'string' ? req.query.key : '';
     if (!isValidBucketOrSlug(bucketName)) {
@@ -1302,19 +1400,21 @@ async function startServer(): Promise<void> {
     }
     const normalizedAwsKey = key.endsWith('/') ? `${safeKey}/` : safeKey;
 
-    const status = await aws.getStatus(store.getState().defaultRegion);
-    if (status.mode === 'aws-live') {
+    const awsCtx = resolveUserAwsContext(req, user, userStore.getState().defaultRegion);
+    if (awsCtx) {
       try {
-        await aws.deleteS3Object(bucketName, normalizedAwsKey, status.region);
-        res.json({ deleted: true });
-        return;
+        const deleted = await aws.deleteS3Object(bucketName, normalizedAwsKey, awsCtx);
+        if (deleted) {
+          res.json({ deleted: true });
+          return;
+        }
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete AWS object.' });
         return;
       }
     }
 
-    const ok = store.deleteLocalObject(bucketName, safeKey);
+    const ok = userStore.deleteLocalObject(bucketName, safeKey);
     if (!ok) {
       res.status(404).json({ error: 'Object not found.' });
       return;
@@ -1322,13 +1422,19 @@ async function startServer(): Promise<void> {
     res.json({ deleted: true });
   });
 
-  // ---- Costs & Guardrails ----
+  // ---- Costs & Guardrails (Strictly Per-Account) ----
   app.get('/api/costs', async (req, res) => {
-    const localCosts = store.computeLocalCostOverview();
-    const status = await aws.getStatus(store.getState().defaultRegion);
+    const user = await getVerifiedUser(req);
+    if (!user) {
+      res.json(buildGuestPracticeCostOverview());
+      return;
+    }
+    const userStore = storeManager.getForUser(user.uid);
+    const localCosts = userStore.computeLocalCostOverview();
+    const awsCtx = resolveUserAwsContext(req, user, userStore.getState().defaultRegion);
 
-    if (status.mode === 'aws-live' && (await hasVerifiedAuth(req))) {
-      const liveCost = await aws.getLiveCostSummary();
+    if (awsCtx) {
+      const liveCost = await aws.getLiveCostSummary(awsCtx);
       if (liveCost) {
         const dayCount = Math.max(1, liveCost.dailySeries.length);
         const now = new Date();
@@ -1351,35 +1457,40 @@ async function startServer(): Promise<void> {
   app.patch('/api/costs/budget', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
+    const userStore = storeManager.getForUser(user.uid);
     const budgetCapUsd = typeof req.body?.budgetCapUsd === 'number' ? req.body.budgetCapUsd : undefined;
     const alertThresholds = Array.isArray(req.body?.alertThresholds)
       ? req.body.alertThresholds
       : undefined;
-    store.updateBudget(budgetCapUsd, alertThresholds);
-    res.json(store.computeLocalCostOverview());
+    userStore.updateBudget(budgetCapUsd, alertThresholds);
+    res.json(userStore.computeLocalCostOverview());
   });
 
   app.post('/api/costs/idle/:id/cleanup', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
-    const updated = store.cleanupIdleResource(req.params.id);
+    const userStore = storeManager.getForUser(user.uid);
+    const updated = userStore.cleanupIdleResource(req.params.id);
     if (!updated) {
       res.status(404).json({ error: 'Idle resource not found.' });
       return;
     }
-    res.json({ resource: updated, costs: store.computeLocalCostOverview() });
+    res.json({ resource: updated, costs: userStore.computeLocalCostOverview() });
   });
 
   app.post('/api/costs/idle/cleanup-all', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
-    const reclaimedUsd = store.cleanupAllIdleResources();
-    res.json({ reclaimedUsd, costs: store.computeLocalCostOverview() });
+    const userStore = storeManager.getForUser(user.uid);
+    const reclaimedUsd = userStore.cleanupAllIdleResources();
+    res.json({ reclaimedUsd, costs: userStore.computeLocalCostOverview() });
   });
 
-  // ---- Fair-Code Blueprint Export (No lock-in) ----
-  app.get('/api/export/blueprint', (_req, res) => {
-    const state = store.getState();
+  // ---- Fair-Code Blueprint Export (Strictly Per-Account) ----
+  app.get('/api/export/blueprint', async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const state = storeManager.getForUser(user.uid).getState();
     const blueprint = {
       generator: 'MyClearCloud Fair-Code AWS Blueprint',
       exportedAt: new Date().toISOString(),

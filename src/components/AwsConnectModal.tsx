@@ -99,7 +99,10 @@ export function AwsConnectModal({
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; message: string } | null>(null);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setBundle(null);
+      return;
+    }
     setFeedback(null);
     setRoleArn(existingRoleArn || '');
     setShowYaml(showTechDetails);
@@ -111,7 +114,7 @@ export function AwsConnectModal({
   useEffect(() => {
     if (!isOpen) return;
     let active = true;
-    const pinnedExtId = existingExternalId || bundle?.externalId;
+    const pinnedExtId = existingExternalId || undefined;
     fetchCloudFormationTemplate(region, pinnedExtId, accessMode).then((res) => {
       if (active && res) setBundle(res);
     });

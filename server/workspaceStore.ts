@@ -26,9 +26,12 @@ export interface WorkspaceState {
 }
 
 const DATA_ROOT = path.resolve(process.cwd(), 'data');
-const STATE_FILE = path.join(DATA_ROOT, 'workspace.json');
-const S3_ROOT = path.join(DATA_ROOT, 's3');
-const SITES_ROOT = path.join(DATA_ROOT, 'sites');
+const USERS_ROOT = path.join(DATA_ROOT, 'users');
+const VALID_TENANT_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export function isValidTenantId(uid: string): boolean {
+  return typeof uid === 'string' && VALID_TENANT_ID.test(uid);
+}
 
 const VALID_REGIONS = new Set<AwsRegion>([
   'us-east-1',
@@ -238,423 +241,68 @@ export function buildTemplateHtml(
 </html>`;
 }
 
-function ensureDirs(): void {
-  fs.mkdirSync(DATA_ROOT, { recursive: true });
-  fs.mkdirSync(S3_ROOT, { recursive: true });
-  fs.mkdirSync(SITES_ROOT, { recursive: true });
-}
-
-function hoursAgo(hours: number): string {
-  return new Date(Date.now() - hours * 3600 * 1000).toISOString();
-}
-
-function daysAgo(days: number): string {
-  return new Date(Date.now() - days * 86400 * 1000).toISOString();
-}
-
 function createInitialState(): WorkspaceState {
   return {
     defaultRegion: 'us-east-1',
-    budgetCapUsd: 100,
+    budgetCapUsd: 25,
     alertThresholds: [
       { pct: 50, enabled: true },
       { pct: 80, enabled: true },
       { pct: 100, enabled: true },
     ],
-    sites: [
-      {
-        id: 'site_marketing',
-        name: 'Acme Marketing Site',
-        slug: 'acme-marketing',
-        bucketName: 'clouddock-site-acme-marketing',
-        distributionId: 'E2X9K4M8P1Q7VZ',
-        customDomain: 'www.acme-app.dev',
-        region: 'us-east-1',
-        sourceType: 'template',
-        sourceLabel: 'SaaS Product Landing',
-        status: 'live',
-        autoHttps: true,
-        cdnInvalidatedAt: hoursAgo(3),
-        createdAt: daysAgo(14),
-        updatedAt: hoursAgo(3),
-        monthlyRequests: 148200,
-        sizeBytes: 2480,
-        activeRevision: 3,
-        revisions: [
-          {
-            version: 3,
-            deployedAt: hoursAgo(3),
-            note: 'Updated hero pricing copy and invalidated CloudFront edge cache',
-            sizeBytes: 2480,
-            fileCount: 1,
-          },
-          {
-            version: 2,
-            deployedAt: daysAgo(4),
-            note: 'Added customer metrics strip',
-            sizeBytes: 2310,
-            fileCount: 1,
-          },
-          {
-            version: 1,
-            deployedAt: daysAgo(14),
-            note: 'Initial one-click S3 + CloudFront deployment',
-            sizeBytes: 1980,
-            fileCount: 1,
-          },
-        ],
-        files: ['index.html'],
-      },
-      {
-        id: 'site_docs',
-        name: 'API Documentation',
-        slug: 'developer-docs',
-        bucketName: 'clouddock-site-developer-docs',
-        distributionId: 'E3R7T2N9W4B6KL',
-        customDomain: 'docs.acme-app.dev',
-        region: 'us-east-1',
-        sourceType: 'template',
-        sourceLabel: 'Developer Documentation',
-        status: 'live',
-        autoHttps: true,
-        cdnInvalidatedAt: daysAgo(1),
-        createdAt: daysAgo(21),
-        updatedAt: daysAgo(1),
-        monthlyRequests: 64900,
-        sizeBytes: 2140,
-        activeRevision: 2,
-        revisions: [
-          {
-            version: 2,
-            deployedAt: daysAgo(1),
-            note: 'Published webhook quickstart guide',
-            sizeBytes: 2140,
-            fileCount: 1,
-          },
-          {
-            version: 1,
-            deployedAt: daysAgo(21),
-            note: 'Initial docs portal publish',
-            sizeBytes: 1850,
-            fileCount: 1,
-          },
-        ],
-        files: ['index.html'],
-      },
-    ],
-    services: [
-      {
-        id: 'svc_core_api',
-        name: 'Core REST API',
-        slug: 'core-rest-api',
-        sourceType: 'git',
-        sourceUri: 'https://github.com/acme-labs/core-api',
-        runtime: 'Node.js 22',
-        port: 8080,
-        region: 'us-east-1',
-        tier: 'standard',
-        monthlyEstimateUsd: 24.0,
-        minInstances: 1,
-        maxInstances: 4,
-        scaleToZero: false,
-        status: 'running',
-        endpointUrl: 'https://core-rest-api.us-east-1.awsapprunner.com',
-        activeRevision: 4,
-        revisions: [
-          {
-            version: 4,
-            deployedAt: hoursAgo(5),
-            sourceUri: 'https://github.com/acme-labs/core-api@main',
-            note: 'Enabled response compression and connection pooling',
-          },
-          {
-            version: 3,
-            deployedAt: daysAgo(3),
-            sourceUri: 'https://github.com/acme-labs/core-api@v1.4.2',
-            note: 'Added Stripe webhook endpoint',
-          },
-        ],
-        envVars: [
-          { key: 'NODE_ENV', value: 'production', secret: false },
-          { key: 'LOG_LEVEL', value: 'info', secret: false },
-          { key: 'CORS_ORIGIN', value: 'https://www.acme-app.dev', secret: false },
-          { key: 'WEBHOOK_SIGNING_KEY', value: 'whsec_demo_redacted_value', secret: true },
-        ],
-        logs: [
-          {
-            id: 'log_1',
-            timestamp: hoursAgo(5),
-            level: 'info',
-            message: 'Provisioned App Runner service and attached minimal IAM execution role.',
-          },
-          {
-            id: 'log_2',
-            timestamp: hoursAgo(5),
-            level: 'info',
-            message: 'Health check passed on GET /health (200 OK in 14ms). Routing traffic to revision #4.',
-          },
-          {
-            id: 'log_3',
-            timestamp: hoursAgo(2),
-            level: 'info',
-            message: 'Auto-scaling nominal: 1/4 active instances · p95 latency 38ms.',
-          },
-          {
-            id: 'log_4',
-            timestamp: hoursAgo(1),
-            level: 'warn',
-            message: 'Rate limit threshold approached for client ip 203.0.113.42 (420/500 rpm).',
-          },
-        ],
-        createdAt: daysAgo(18),
-        updatedAt: hoursAgo(5),
-        awsResources: {
-          appRunnerArn: 'arn:aws:apprunner:us-east-1:000000000000:service/core-rest-api/9a8f12c4',
-          logGroup: '/aws/apprunner/core-rest-api/service',
-          iamRole: 'clouddock-apprunner-core-rest-api-role',
-        },
-      },
-      {
-        id: 'svc_worker',
-        name: 'PDF Invoice Worker',
-        slug: 'pdf-invoice-worker',
-        sourceType: 'image',
-        sourceUri: 'public.ecr.aws/acme/pdf-worker:2.1',
-        runtime: 'Python 3.12',
-        port: 8000,
-        region: 'us-west-2',
-        tier: 'starter',
-        monthlyEstimateUsd: 7.5,
-        minInstances: 0,
-        maxInstances: 2,
-        scaleToZero: true,
-        status: 'running',
-        endpointUrl: 'https://pdf-invoice-worker.us-west-2.awsapprunner.com',
-        activeRevision: 2,
-        revisions: [
-          {
-            version: 2,
-            deployedAt: daysAgo(2),
-            sourceUri: 'public.ecr.aws/acme/pdf-worker:2.1',
-            note: 'Switched to scale-to-zero profile for off-hours savings',
-          },
-          {
-            version: 1,
-            deployedAt: daysAgo(12),
-            sourceUri: 'public.ecr.aws/acme/pdf-worker:2.0',
-            note: 'Initial container deployment',
-          },
-        ],
-        envVars: [
-          { key: 'PYTHONUNBUFFERED', value: '1', secret: false },
-          { key: 'OUTPUT_BUCKET', value: 'acme-customer-uploads', secret: false },
-        ],
-        logs: [
-          {
-            id: 'log_w1',
-            timestamp: daysAgo(2),
-            level: 'info',
-            message: 'Pulled image public.ecr.aws/acme/pdf-worker:2.1 (142 MB) in 6.4s.',
-          },
-          {
-            id: 'log_w2',
-            timestamp: hoursAgo(4),
-            level: 'info',
-            message: 'Processed batch of 18 invoices and uploaded PDFs to s3://acme-customer-uploads/invoices/.',
-          },
-        ],
-        createdAt: daysAgo(12),
-        updatedAt: daysAgo(2),
-        awsResources: {
-          appRunnerArn: 'arn:aws:apprunner:us-west-2:000000000000:service/pdf-invoice-worker/4b1c77d1',
-          logGroup: '/aws/apprunner/pdf-invoice-worker/service',
-          iamRole: 'clouddock-apprunner-pdf-invoice-worker-role',
-        },
-      },
-    ],
-    buckets: [
-      {
-        name: 'acme-customer-uploads',
-        region: 'us-east-1',
-        createdAt: daysAgo(30),
-        publicAccess: 'private',
-        corsEnabled: true,
-        objectCount: 3,
-        totalSizeBytes: 0,
-        source: 'local',
-      },
-      {
-        name: 'acme-public-media',
-        region: 'us-east-1',
-        createdAt: daysAgo(24),
-        publicAccess: 'public-read',
-        corsEnabled: true,
-        objectCount: 2,
-        totalSizeBytes: 0,
-        source: 'local',
-      },
-      {
-        name: 'acme-db-backups',
-        region: 'eu-west-1',
-        createdAt: daysAgo(45),
-        publicAccess: 'private',
-        corsEnabled: false,
-        objectCount: 1,
-        totalSizeBytes: 0,
-        source: 'local',
-      },
-    ],
-    idleResources: [
-      {
-        id: 'idle_ec2_dev',
-        name: 'dev-sandbox-bastion (t3.medium)',
-        awsService: 'EC2',
-        region: 'us-east-1',
-        reason: 'CPU < 1.2% and zero SSH sessions over the last 11 days',
-        monthlySavingsUsd: 30.37,
-        status: 'idle',
-        resourceId: 'i-09f84b2c71a4e5012',
-      },
-      {
-        id: 'idle_ebs_vol',
-        name: 'old-staging-data-volume (120 GB gp3)',
-        awsService: 'EBS',
-        region: 'us-east-1',
-        reason: 'Unattached EBS volume still incurring monthly storage charges',
-        monthlySavingsUsd: 9.6,
-        status: 'idle',
-        resourceId: 'vol-04c81e992a7b310fe',
-      },
-      {
-        id: 'idle_nat_gw',
-        name: 'staging-preview-eip',
-        awsService: 'VPC / Elastic IP',
-        region: 'us-west-2',
-        reason: 'Allocated Elastic IP not associated with a running instance',
-        monthlySavingsUsd: 3.65,
-        status: 'idle',
-        resourceId: 'eipalloc-07a3d90c11b208f41',
-      },
-    ],
-    activities: [
-      {
-        id: 'act_1',
-        timestamp: hoursAgo(3),
-        category: 'static',
-        action: 'Deployed revision #3',
-        target: 'Acme Marketing Site',
-        detail: 'Uploaded bundle to S3 and invalidated CloudFront distribution E2X9K4M8P1Q7VZ',
-        region: 'us-east-1',
-      },
-      {
-        id: 'act_2',
-        timestamp: hoursAgo(5),
-        category: 'service',
-        action: 'Rolled out revision #4',
-        target: 'Core REST API',
-        detail: 'Zero-downtime deployment healthy on port 8080 (Node.js 22)',
-        region: 'us-east-1',
-      },
-      {
-        id: 'act_3',
-        timestamp: daysAgo(1),
-        category: 's3',
-        action: 'Enabled Web CORS preset',
-        target: 'acme-customer-uploads',
-        detail: 'Configured GET/PUT/POST headers for browser direct uploads',
-        region: 'us-east-1',
-      },
-      {
-        id: 'act_4',
-        timestamp: daysAgo(2),
-        category: 'cost',
-        action: 'Flagged 3 idle AWS resources',
-        target: '$43.62/mo potential savings',
-        detail: 'Detected idle EC2 bastion, unattached 120 GB EBS volume, and unused Elastic IP',
-        region: 'us-east-1',
-      },
-    ],
+    sites: [],
+    services: [],
+    buckets: [],
+    idleResources: [],
+    activities: [],
   };
 }
 
-function seedLocalFiles(state: WorkspaceState): void {
-  // Seed real static site preview HTML files
-  for (const site of state.sites) {
-    const siteDir = resolveConfinedPath(SITES_ROOT, site.slug);
-    if (!siteDir) continue;
-    fs.mkdirSync(siteDir, { recursive: true });
-    const indexPath = path.join(siteDir, 'index.html');
-    if (!fs.existsSync(indexPath)) {
-      const templateId = site.slug === 'developer-docs' ? 'docs-portal' : 'saas-landing';
-      const html = buildTemplateHtml(templateId, site.name, site.slug);
-      fs.writeFileSync(indexPath, html, 'utf-8');
-      site.sizeBytes = Buffer.byteLength(html, 'utf-8');
-    }
-  }
-
-  // Seed real S3 objects so browsing, downloading, and share links work immediately
-  const sampleObjects: { bucket: string; key: string; content: string }[] = [
-    {
-      bucket: 'acme-customer-uploads',
-      key: 'invoices/2026-12-summary.csv',
-      content: 'invoice_id,customer,amount_usd,status\nINV-1041,Northwind Studio,249.00,paid\nINV-1042,Kiteworks Labs,499.00,paid\nINV-1043,Meridian Ops,120.00,pending\n',
-    },
-    {
-      bucket: 'acme-customer-uploads',
-      key: 'exports/active-users.json',
-      content: JSON.stringify(
-        { exportedAt: new Date().toISOString(), activeWorkspaces: 42, region: 'us-east-1' },
-        null,
-        2
-      ),
-    },
-    {
-      bucket: 'acme-customer-uploads',
-      key: 'readme.txt',
-      content: 'Private customer uploads bucket managed via CloudDock with Block Public Access enabled.\n',
-    },
-    {
-      bucket: 'acme-public-media',
-      key: 'brand/clouddock-mark.svg',
-      content:
-        '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128"><rect width="128" height="128" rx="24" fill="#2563EB"/><path d="M36 74a18 18 0 0 1 4-35 24 24 0 0 1 46 6 16 16 0 0 1 4 31H36z" fill="#ffffff"/></svg>',
-    },
-    {
-      bucket: 'acme-public-media',
-      key: 'manifests/release-notes.md',
-      content: '# Release Notes\n\n- One-click S3 + CloudFront static deployments\n- Automatic HTTPS certificates\n- Zero-config CORS presets\n',
-    },
-    {
-      bucket: 'acme-db-backups',
-      key: 'snapshots/2026-12-19-schema.sql',
-      content: '-- Snapshot metadata\nCREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL);\n',
-    },
-  ];
-
-  for (const bucket of state.buckets) {
-    const bucketDir = resolveConfinedPath(S3_ROOT, bucket.name);
-    if (!bucketDir) continue;
-    fs.mkdirSync(bucketDir, { recursive: true });
-  }
-
-  for (const item of sampleObjects) {
-    const target = resolveConfinedPath(S3_ROOT, item.bucket, item.key);
-    if (!target) continue;
-    if (!fs.existsSync(target)) {
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, item.content, 'utf-8');
-    }
-  }
+export function buildGuestPracticeCostOverview(): CostOverview {
+  const now = new Date();
+  const monthLabel = now.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+  return {
+    source: 'local',
+    monthLabel,
+    mtdSpendUsd: 0,
+    forecastedSpendUsd: 0,
+    budgetCapUsd: 25,
+    dailyAverageUsd: 0,
+    alertThresholds: [
+      { pct: 50, enabled: true },
+      { pct: 80, enabled: true },
+      { pct: 100, enabled: true },
+    ],
+    dailySeries: [],
+    serviceBreakdown: [],
+    idleResources: [],
+  };
 }
 
 export class WorkspaceStore {
+  private readonly tenantRoot: string;
+  private readonly stateFile: string;
+  private readonly s3Root: string;
+  private readonly sitesRoot: string;
   private state: WorkspaceState;
 
-  constructor() {
-    ensureDirs();
-    if (fs.existsSync(STATE_FILE)) {
+  constructor(tenantId: string) {
+    if (!isValidTenantId(tenantId)) {
+      throw new Error('Invalid workspace tenant identifier.');
+    }
+    const confinedRoot = resolveConfinedPath(USERS_ROOT, tenantId);
+    if (!confinedRoot) {
+      throw new Error('Could not confine workspace tenant directory.');
+    }
+    this.tenantRoot = confinedRoot;
+    this.stateFile = path.join(confinedRoot, 'workspace.json');
+    this.s3Root = path.join(confinedRoot, 's3');
+    this.sitesRoot = path.join(confinedRoot, 'sites');
+
+    this.ensureDirs();
+    if (fs.existsSync(this.stateFile)) {
       try {
-        const raw = fs.readFileSync(STATE_FILE, 'utf-8');
+        const raw = fs.readFileSync(this.stateFile, 'utf-8');
         this.state = JSON.parse(raw) as WorkspaceState;
       } catch {
         this.state = createInitialState();
@@ -662,14 +310,19 @@ export class WorkspaceStore {
     } else {
       this.state = createInitialState();
     }
-    seedLocalFiles(this.state);
     this.recomputeBucketStats();
     this.save();
   }
 
+  private ensureDirs(): void {
+    fs.mkdirSync(this.tenantRoot, { recursive: true });
+    fs.mkdirSync(this.s3Root, { recursive: true });
+    fs.mkdirSync(this.sitesRoot, { recursive: true });
+  }
+
   private save(): void {
-    ensureDirs();
-    fs.writeFileSync(STATE_FILE, JSON.stringify(this.state, null, 2), 'utf-8');
+    this.ensureDirs();
+    fs.writeFileSync(this.stateFile, JSON.stringify(this.state, null, 2), 'utf-8');
   }
 
   public getState(): WorkspaceState {
@@ -714,7 +367,7 @@ export class WorkspaceStore {
     autoHttps: boolean;
     files: { path: string; contentBase64: string }[];
   }): StaticSite {
-    const siteDir = resolveConfinedPath(SITES_ROOT, input.slug);
+    const siteDir = resolveConfinedPath(this.sitesRoot, input.slug);
     if (!siteDir) throw new Error('Invalid site slug');
     fs.mkdirSync(siteDir, { recursive: true });
 
@@ -797,7 +450,7 @@ export class WorkspaceStore {
     let fileCount = site.files.length;
 
     if (files && files.length > 0) {
-      const siteDir = resolveConfinedPath(SITES_ROOT, site.slug);
+      const siteDir = resolveConfinedPath(this.sitesRoot, site.slug);
       if (siteDir) {
         fs.mkdirSync(siteDir, { recursive: true });
         totalSize = 0;
@@ -885,7 +538,7 @@ export class WorkspaceStore {
     const idx = this.state.sites.findIndex((s) => s.id === id);
     if (idx === -1) return false;
     const [removed] = this.state.sites.splice(idx, 1);
-    const siteDir = resolveConfinedPath(SITES_ROOT, removed.slug);
+    const siteDir = resolveConfinedPath(this.sitesRoot, removed.slug);
     if (siteDir && fs.existsSync(siteDir)) {
       fs.rmSync(siteDir, { recursive: true, force: true });
     }
@@ -902,7 +555,7 @@ export class WorkspaceStore {
 
   public getSiteFilePath(slug: string, reqPath: string): string | null {
     if (!isValidBucketOrSlug(slug)) return null;
-    const siteDir = resolveConfinedPath(SITES_ROOT, slug);
+    const siteDir = resolveConfinedPath(this.sitesRoot, slug);
     if (!siteDir || !fs.existsSync(siteDir)) return null;
     const cleaned = reqPath.replace(/^\/+/, '') || 'index.html';
     const safeKey = sanitizeObjectKey(cleaned);
@@ -1123,7 +776,7 @@ export class WorkspaceStore {
 
   // ---- Local S3 Bucket & Object Manager ----
   private walkLocalBucket(bucketName: string): S3ObjectItem[] {
-    const bucketDir = resolveConfinedPath(S3_ROOT, bucketName);
+    const bucketDir = resolveConfinedPath(this.s3Root, bucketName);
     if (!bucketDir || !fs.existsSync(bucketDir)) return [];
 
     const items: S3ObjectItem[] = [];
@@ -1193,7 +846,7 @@ export class WorkspaceStore {
     if (this.state.buckets.some((b) => b.name === name)) {
       throw new Error(`Bucket "${name}" already exists`);
     }
-    const bucketDir = resolveConfinedPath(S3_ROOT, name);
+    const bucketDir = resolveConfinedPath(this.s3Root, name);
     if (!bucketDir) throw new Error('Invalid bucket name');
     fs.mkdirSync(bucketDir, { recursive: true });
 
@@ -1242,7 +895,7 @@ export class WorkspaceStore {
     const idx = this.state.buckets.findIndex((b) => b.name === bucketName);
     if (idx === -1) return false;
     const [removed] = this.state.buckets.splice(idx, 1);
-    const bucketDir = resolveConfinedPath(S3_ROOT, bucketName);
+    const bucketDir = resolveConfinedPath(this.s3Root, bucketName);
     if (bucketDir && fs.existsSync(bucketDir)) {
       fs.rmSync(bucketDir, { recursive: true, force: true });
     }
@@ -1258,7 +911,7 @@ export class WorkspaceStore {
   public putLocalObject(bucketName: string, key: string, contentBuffer: Buffer): S3ObjectItem {
     const safeKey = sanitizeObjectKey(key);
     if (!safeKey) throw new Error('Invalid object key');
-    const bucketDir = resolveConfinedPath(S3_ROOT, bucketName);
+    const bucketDir = resolveConfinedPath(this.s3Root, bucketName);
     if (!bucketDir || !fs.existsSync(bucketDir)) throw new Error('Bucket not found');
     const targetPath = resolveConfinedPath(bucketDir, safeKey);
     if (!targetPath) throw new Error('Invalid object path');
@@ -1291,7 +944,7 @@ export class WorkspaceStore {
   public createLocalFolder(bucketName: string, folderKey: string): void {
     const clean = sanitizeObjectKey(folderKey.replace(/\/+$/, ''));
     if (!clean) throw new Error('Invalid folder name');
-    const bucketDir = resolveConfinedPath(S3_ROOT, bucketName);
+    const bucketDir = resolveConfinedPath(this.s3Root, bucketName);
     if (!bucketDir || !fs.existsSync(bucketDir)) throw new Error('Bucket not found');
     const targetDir = resolveConfinedPath(bucketDir, clean);
     if (!targetDir) throw new Error('Invalid folder path');
@@ -1302,7 +955,7 @@ export class WorkspaceStore {
     if (!isValidBucketOrSlug(bucketName)) return null;
     const safeKey = sanitizeObjectKey(key);
     if (!safeKey) return null;
-    const bucketDir = resolveConfinedPath(S3_ROOT, bucketName);
+    const bucketDir = resolveConfinedPath(this.s3Root, bucketName);
     if (!bucketDir) return null;
     const filePath = resolveConfinedPath(bucketDir, safeKey);
     if (!filePath || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) return null;
@@ -1312,7 +965,7 @@ export class WorkspaceStore {
   public deleteLocalObject(bucketName: string, key: string): boolean {
     const safeKey = sanitizeObjectKey(key.replace(/\/+$/, ''));
     if (!safeKey) return false;
-    const bucketDir = resolveConfinedPath(S3_ROOT, bucketName);
+    const bucketDir = resolveConfinedPath(this.s3Root, bucketName);
     if (!bucketDir) return false;
     const target = resolveConfinedPath(bucketDir, safeKey);
     if (!target || !fs.existsSync(target)) return false;
@@ -1404,8 +1057,9 @@ export class WorkspaceStore {
       .reduce((acc, s) => acc + s.monthlyEstimateUsd, 0);
 
     const staticSiteMonthly = this.state.sites.length * 1.45;
-    const s3Monthly = Math.max(1.2, this.state.buckets.length * 1.35);
-    const cloudWatchMonthly = 2.8;
+    const s3Monthly = this.state.buckets.length > 0 ? this.state.buckets.length * 1.35 : 0;
+    const cloudWatchMonthly =
+      this.state.services.length > 0 || this.state.sites.length > 0 ? 2.8 : 0;
     const activeIdleMonthly = this.state.idleResources
       .filter((r) => r.status === 'idle')
       .reduce((acc, r) => acc + r.monthlySavingsUsd, 0);
@@ -1474,5 +1128,28 @@ export class WorkspaceStore {
       serviceBreakdown,
       idleResources: this.state.idleResources,
     };
+  }
+}
+
+const MAX_CACHED_TENANT_STORES = 200;
+
+export class WorkspaceStoreManager {
+  private readonly stores = new Map<string, WorkspaceStore>();
+
+  public getForUser(uid: string): WorkspaceStore {
+    if (!isValidTenantId(uid)) {
+      throw new Error('Invalid authenticated user identifier.');
+    }
+    const existing = this.stores.get(uid);
+    if (existing) return existing;
+
+    if (this.stores.size >= MAX_CACHED_TENANT_STORES) {
+      const oldestKey = this.stores.keys().next().value;
+      if (oldestKey) this.stores.delete(oldestKey);
+    }
+
+    const created = new WorkspaceStore(uid);
+    this.stores.set(uid, created);
+    return created;
   }
 }

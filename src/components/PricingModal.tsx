@@ -67,10 +67,13 @@ const PLAN_PRICING = {
     shortName: 'Pro',
     audience: 'For solo founders & startups',
     summary: 'Automate idle cloud savings and export production-ready Terraform.',
-    monthlyUsd: 19,
-    yearlyMonthlyUsd: 15,
-    yearlyTotalUsd: 180,
-    yearlySavingsUsd: 48,
+    regularMonthlyUsd: 19,
+    regularYearlyMonthlyUsd: 15,
+    monthlyUsd: 4.99,
+    yearlyMonthlyUsd: 3.99,
+    yearlyTotalUsd: 47.88,
+    yearlySavingsUsd: 12,
+    annualDiscountLabel: '20%',
     features: [
       'Everything in Solo Free',
       'Scheduled Auto-Sleep (7d / 14d idle)',
@@ -79,9 +82,9 @@ const PLAN_PRICING = {
       'Daily Health Check & spend alerts',
     ],
     unlockHighlights: [
+      'Early launch rate locked in while your subscription stays active',
       'Instant unlock of scheduled Auto-Sleep & multi-stage AWS accounts',
       'Unlimited production Terraform (.tf) infrastructure exports',
-      'Cancel anytime in one click — fair-code guarantee',
     ],
   },
   team: {
@@ -89,10 +92,13 @@ const PLAN_PRICING = {
     shortName: 'Team',
     audience: 'For agencies & scaling teams',
     summary: 'Shared cloud control plane with approval gates across client accounts.',
-    monthlyUsd: 49,
-    yearlyMonthlyUsd: 39,
-    yearlyTotalUsd: 468,
-    yearlySavingsUsd: 120,
+    regularMonthlyUsd: 49,
+    regularYearlyMonthlyUsd: 39,
+    monthlyUsd: 14.99,
+    yearlyMonthlyUsd: 11.99,
+    yearlyTotalUsd: 143.88,
+    yearlySavingsUsd: 36,
+    annualDiscountLabel: '20%',
     features: [
       'Everything in Pro Automation',
       '5 team seats included per workspace',
@@ -101,9 +107,9 @@ const PLAN_PRICING = {
       'Hard spend caps & compliance audit log',
     ],
     unlockHighlights: [
+      'Early launch rate locked in — just $2.40/seat/mo billed yearly',
       '5 workspace seats with shared architecture canvases',
       'Unlimited client AWS account profiles & approval gates',
-      'Hard budget caps & enforced AI safety guardrails',
     ],
   },
 } as const;
@@ -145,12 +151,13 @@ export function PricingModal({
   const [licenseInput, setLicenseInput] = useState('');
   const [licenseBusy, setLicenseBusy] = useState(false);
 
-  // Clear pending checkout session if user signs out
+  // Clear pending checkout session, notices, and sub-views whenever user signs out or switches accounts
   useEffect(() => {
-    if (!isSignedIn) {
-      setCheckoutSession(null);
-    }
-  }, [isSignedIn]);
+    setCheckoutSession(null);
+    setNotice(null);
+    setLicenseInput('');
+    setView('plans');
+  }, [isSignedIn, userEmail]);
 
   // Reset transient sub-views cleanly when modal re-opens
   useEffect(() => {
@@ -482,8 +489,13 @@ export function PricingModal({
           {/* ==================== VIEW 1: CLASSIC SAAS PRICING ==================== */}
           {view === 'plans' && (
             <div className="space-y-8">
-              {/* Active Subscription Control Strip (shown only when Pro or Team is active) */}
-              {(planTier === 'pro' || planTier === 'team') && (
+              {/* Active Subscription Control Strip (shown strictly for the verified signed-in subscriber) */}
+              {isSignedIn &&
+                (planTier === 'pro' || planTier === 'team') &&
+                (!licenseStatus?.licensee ||
+                  (userEmail &&
+                    licenseStatus.licensee.trim().toLowerCase() ===
+                      userEmail.trim().toLowerCase())) && (
                 <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-300/80 bg-emerald-50/70 px-4 py-3.5 dark:border-emerald-900/60 dark:bg-emerald-950/25">
                   <div className="space-y-0.5">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -492,13 +504,13 @@ export function PricingModal({
                         {licenseStatus?.edition ??
                           (planTier === 'team' ? 'Team & Agency' : 'Pro Automation')}
                       </span>
-                      {licenseStatus?.licensee && (
+                      {userEmail && (
                         <>
                           <span aria-hidden="true" className="text-stone-400">
                             ·
                           </span>
                           <span className="font-mono text-stone-600 dark:text-stone-300">
-                            {licenseStatus.licensee}
+                            {userEmail}
                           </span>
                         </>
                       )}
@@ -559,10 +571,10 @@ export function PricingModal({
                   id="pricing-modal-title"
                   className="font-display text-2xl font-bold tracking-tight text-balance text-stone-950 sm:text-3xl dark:text-stone-50"
                 >
-                  Simple, transparent pricing
+                  Early launch pricing, built for builders
                 </h2>
                 <p className="mt-2 text-sm text-stone-600 dark:text-stone-400">
-                  Start free on Solo. Sign in to upgrade anytime for scheduled cloud auto-sleep and production Terraform.
+                  Start free forever on Solo. Lock in early-bird Pro &amp; Team rates while we grow — cancel anytime.
                 </p>
 
                 {/* Classic Segmented Billing Toggle */}
@@ -632,10 +644,10 @@ export function PricingModal({
 
                   <ul className="mt-6 space-y-2.5 border-t border-[#efe7d8] pt-5 text-xs text-stone-700 dark:border-[#201c18] dark:text-stone-300">
                     {[
-                      'All 9 AWS & AI visual blocks',
+                      'All 10 AWS, Docker & AI visual blocks',
                       'Personal Practice workspace',
-                      'Unlimited AWS CLI (.sh) export',
-                      'Manual sleep & Health Check',
+                      'Unlimited Docker Pack & AWS CLI (.sh) export',
+                      'Manual sleep & Safety Check',
                     ].map((feat) => (
                       <li key={feat} className="flex items-start gap-2.5">
                         <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-stone-500 dark:text-stone-400" />
@@ -659,16 +671,26 @@ export function PricingModal({
                     <h3 className="mt-1 font-display text-lg font-bold text-stone-950 dark:text-stone-50">
                       {PLAN_PRICING.pro.name}
                     </h3>
-                    <div className="mt-4 flex items-baseline gap-1.5">
+                    <div className="mt-4 flex items-baseline gap-2">
                       <span className="font-mono text-4xl font-bold tracking-tight text-stone-950 tabular-nums dark:text-orange-400">
-                        ${annual ? PLAN_PRICING.pro.yearlyMonthlyUsd : PLAN_PRICING.pro.monthlyUsd}
+                        $
+                        {(annual
+                          ? PLAN_PRICING.pro.yearlyMonthlyUsd
+                          : PLAN_PRICING.pro.monthlyUsd
+                        ).toFixed(2)}
+                      </span>
+                      <span className="font-mono text-sm text-stone-400 line-through tabular-nums dark:text-stone-500">
+                        $
+                        {annual
+                          ? PLAN_PRICING.pro.regularYearlyMonthlyUsd
+                          : PLAN_PRICING.pro.regularMonthlyUsd}
                       </span>
                       <span className="text-xs text-stone-500 dark:text-stone-400">/ month</span>
                     </div>
                     <p className="mt-1.5 font-mono text-xs text-stone-500 tabular-nums dark:text-stone-400">
                       {annual
-                        ? `Billed $${PLAN_PRICING.pro.yearlyTotalUsd}/yr — save $${PLAN_PRICING.pro.yearlySavingsUsd}`
-                        : `Billed $${PLAN_PRICING.pro.monthlyUsd} monthly`}
+                        ? `Launch rate · $${PLAN_PRICING.pro.yearlyTotalUsd.toFixed(2)}/yr (save $${PLAN_PRICING.pro.yearlySavingsUsd})`
+                        : `Launch rate · $${PLAN_PRICING.pro.monthlyUsd.toFixed(2)}/mo (reg. $${PLAN_PRICING.pro.regularMonthlyUsd})`}
                     </p>
                     <p className="mt-3 text-xs leading-relaxed text-stone-600 dark:text-stone-300">
                       {PLAN_PRICING.pro.summary}
@@ -718,16 +740,26 @@ export function PricingModal({
                     <h3 className="mt-1 font-display text-lg font-bold text-stone-950 dark:text-stone-50">
                       {PLAN_PRICING.team.name}
                     </h3>
-                    <div className="mt-4 flex items-baseline gap-1.5">
+                    <div className="mt-4 flex items-baseline gap-2">
                       <span className="font-mono text-4xl font-bold tracking-tight text-stone-950 tabular-nums dark:text-stone-50">
-                        ${annual ? PLAN_PRICING.team.yearlyMonthlyUsd : PLAN_PRICING.team.monthlyUsd}
+                        $
+                        {(annual
+                          ? PLAN_PRICING.team.yearlyMonthlyUsd
+                          : PLAN_PRICING.team.monthlyUsd
+                        ).toFixed(2)}
+                      </span>
+                      <span className="font-mono text-sm text-stone-400 line-through tabular-nums dark:text-stone-500">
+                        $
+                        {annual
+                          ? PLAN_PRICING.team.regularYearlyMonthlyUsd
+                          : PLAN_PRICING.team.regularMonthlyUsd}
                       </span>
                       <span className="text-xs text-stone-500 dark:text-stone-400">/ month</span>
                     </div>
                     <p className="mt-1.5 font-mono text-xs text-stone-500 tabular-nums dark:text-stone-400">
                       {annual
-                        ? `Billed $${PLAN_PRICING.team.yearlyTotalUsd}/yr — save $${PLAN_PRICING.team.yearlySavingsUsd}`
-                        : `Billed $${PLAN_PRICING.team.monthlyUsd} monthly`}
+                        ? `Launch rate · $${PLAN_PRICING.team.yearlyTotalUsd.toFixed(2)}/yr ($2.40/seat/mo)`
+                        : `Launch rate · $${PLAN_PRICING.team.monthlyUsd.toFixed(2)}/mo (reg. $${PLAN_PRICING.team.regularMonthlyUsd})`}
                     </p>
                     <p className="mt-3 text-xs leading-relaxed text-stone-600 dark:text-stone-300">
                       {PLAN_PRICING.team.summary}
@@ -838,9 +870,10 @@ export function PricingModal({
                         }`}
                       >
                         {PLAN_PRICING[tierOption].shortName} · $
-                        {annual
+                        {(annual
                           ? PLAN_PRICING[tierOption].yearlyMonthlyUsd
-                          : PLAN_PRICING[tierOption].monthlyUsd}
+                          : PLAN_PRICING[tierOption].monthlyUsd
+                        ).toFixed(2)}
                         /mo
                       </button>
                     ))}
@@ -873,7 +906,7 @@ export function PricingModal({
                           : 'border-[#dfd5c1] bg-transparent text-stone-600 hover:text-stone-950 dark:border-[#2a241e] dark:text-stone-400 dark:hover:text-stone-200'
                       }`}
                     >
-                      Yearly · Save 20%
+                      Yearly · Save {selectedPlan.annualDiscountLabel}
                     </button>
                   </div>
                 </div>
@@ -893,7 +926,7 @@ export function PricingModal({
                   </div>
                   {annual && (
                     <div className="flex items-center justify-between gap-2 text-emerald-700 dark:text-emerald-400">
-                      <dt>Annual discount (20%)</dt>
+                      <dt>Annual discount ({selectedPlan.annualDiscountLabel})</dt>
                       <dd className="font-mono font-medium tabular-nums">
                         -${selectedPlan.yearlySavingsUsd.toFixed(2)}
                       </dd>
@@ -912,7 +945,8 @@ export function PricingModal({
                         ${dueTodayUsd.toFixed(2)}
                       </span>
                       <span className="block font-mono text-[11px] text-stone-500 tabular-nums dark:text-stone-400">
-                        USD · ${effectiveMonthlyUsd}/mo {annual ? 'billed yearly' : 'billed monthly'}
+                        USD · ${effectiveMonthlyUsd.toFixed(2)}/mo{' '}
+                        {annual ? 'billed yearly' : 'billed monthly'}
                       </span>
                     </dd>
                   </div>

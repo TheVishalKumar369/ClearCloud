@@ -15,13 +15,6 @@ export interface DodoBillingStatus {
     teamMonthly: boolean;
     teamYearly: boolean;
   };
-  recentFulfillment: {
-    tier: 'pro' | 'team';
-    email: string;
-    eventType: string;
-    fulfilledAt: string;
-    keyPreview: string;
-  } | null;
 }
 
 export interface DodoCheckoutRequest {
@@ -129,12 +122,11 @@ interface DodoSubscriptionRecord {
 const LIVE_BASE_URL = 'https://live.dodopayments.com';
 
 const EXPECTED_CENTS: Record<'pro' | 'team', Record<BillingCycle, number>> = {
-  pro: { monthly: 1900, yearly: 18000 },
-  team: { monthly: 4900, yearly: 46800 },
+  pro: { monthly: 499, yearly: 4788 },
+  team: { monthly: 1499, yearly: 14388 },
 };
 
 export class DodoPaymentsService {
-  private recentFulfillment: DodoBillingStatus['recentFulfillment'] = null;
   private readonly pendingSessions = new Map<string, PendingCheckoutRecord>();
   private readonly processedWebhookIds = new Map<string, number>();
   private liveCatalogCache: { fetchedAt: number; items: DodoProductRecord[] } | null = null;
@@ -406,25 +398,21 @@ export class DodoPaymentsService {
     tier: 'pro' | 'team',
     billingCycle: BillingCycle,
     email: string,
-    eventType: string,
+    _eventType: string,
     licenseManager: LicenseManager
   ): { ok: true; tier: 'pro' | 'team'; email: string; activated: boolean } | { ok: false; error: string } {
-    const cleanEmail = email.trim() || 'customer@clearcloud.dev';
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return { ok: false, error: 'A verified customer email is required to activate a plan.' };
+    }
     const durationDays = billingCycle === 'yearly' ? 370 : 35;
-    const issued = licenseManager.issueAndActivateCommercialLicense(
+    const issued = licenseManager.issueAndActivateCommercialLicenseForEmail(
       tier,
       cleanEmail,
       durationDays,
       'dodo'
     );
     if (issued.ok) {
-      this.recentFulfillment = {
-        tier,
-        email: cleanEmail,
-        eventType,
-        fulfilledAt: new Date().toISOString(),
-        keyPreview: issued.status.keyPreview ?? 'CC1...',
-      };
       return { ok: true, tier, email: cleanEmail, activated: true };
     }
     return { ok: false, error: issued.error || 'Could not activate commercial license.' };
@@ -443,7 +431,6 @@ export class DodoPaymentsService {
         teamMonthly: configured,
         teamYearly: configured,
       },
-      recentFulfillment: this.recentFulfillment,
     };
   }
 
@@ -578,9 +565,19 @@ export class DodoPaymentsService {
     const paymentId = input.paymentId?.trim() || '';
     const sessionId = input.sessionId?.trim() || '';
     const expectedEmail = (input.expectedEmail || '').trim().toLowerCase();
+    if (!expectedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(expectedEmail)) {
+      return { ok: false, error: 'A verified signed-in account email is required to verify payment.' };
+    }
+
+    // Reject immediately if a cached pending checkout session belongs to a different account
+    if (sessionId) {
+      const cachedPending = this.pendingSessions.get(sessionId);
+      if (cachedPending && cachedPending.customerEmail.trim().toLowerCase() !== expectedEmail) {
+        return { ok: false, error: 'This checkout session belongs to a different account email.' };
+      }
+    }
 
     const matchesExpectedEmail = (recordEmail?: string | null): boolean => {
-      if (!expectedEmail) return true;
       const cleanRecord = (recordEmail || '').trim().toLowerCase();
       if (!cleanRecord) return false;
       return cleanRecord === expectedEmail;
@@ -620,7 +617,7 @@ export class DodoPaymentsService {
             return this.activateVerifiedPlan(
               resolved.tier,
               resolved.billingCycle,
-              email || expectedEmail || 'customer@clearcloud.dev',
+              expectedEmail,
               'subscription.verified',
               licenseManager
             );
@@ -670,7 +667,7 @@ export class DodoPaymentsService {
             return this.activateVerifiedPlan(
               resolved.tier,
               resolved.billingCycle,
-              verifiedEmail || expectedEmail || 'customer@clearcloud.dev',
+              expectedEmail,
               'payment.verified',
               licenseManager
             );
@@ -761,7 +758,7 @@ export class DodoPaymentsService {
         return this.activateVerifiedPlan(
           resolved.tier,
           resolved.billingCycle,
-          verifiedEmail || expectedEmail || 'customer@clearcloud.dev',
+          expectedEmail,
           'checkout.verified',
           licenseManager
         );
@@ -947,23 +944,28 @@ export class DodoPaymentsService {
       const productId = event.data?.product_id || event.data?.product_cart?.[0]?.product_id;
       const resolved = this.resolveTierAndCycle(productId, event.data?.metadata);
       const email =
-        (typeof event.data?.customer?.email === 'string' && event.data.customer.email.trim()) ||
-        'customer@clearcloud.dev';
+        typeof event.data?.customer?.email === 'string' ? event.data.customer.email.trim().toLowerCase() : '';
 
-      const activated = this.activateVerifiedPlan(
-        resolved.tier,
-        resolved.billingCycle,
-        email,
-        eventType,
-        licenseManager
-      );
-      if (activated.ok) {
-        return { ok: true, eventType, activated: true };
+      if (email) {
+        const activated = this.activateVerifiedPlan(
+          resolved.tier,
+          resolved.billingCycle,
+          email,
+          eventType,
+          licenseManager
+        );
+        if (activated.ok) {
+          return { ok: true, eventType, activated: true };
+        }
       }
     }
 
     if (eventType === 'subscription.cancelled' || eventType === 'subscription.expired') {
-      licenseManager.deactivate();
+      const email =
+        typeof event.data?.customer?.email === 'string' ? event.data.customer.email.trim().toLowerCase() : '';
+      if (email) {
+        licenseManager.deactivateForEmail(email);
+      }
       return { ok: true, eventType, activated: false };
     }
 

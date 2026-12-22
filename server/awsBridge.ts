@@ -8,7 +8,7 @@ import {
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
-import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
+import { AssumeRoleCommand, STSClient } from '@aws-sdk/client-sts';
 import { CostExplorerClient, GetCostAndUsageCommand } from '@aws-sdk/client-cost-explorer';
 import {
   AppRunnerClient,
@@ -24,13 +24,51 @@ import {
 } from '@aws-sdk/client-ecr';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import type { AwsRegion, ConnectionStatus, S3Bucket, S3ObjectItem } from '../src/types.ts';
+import { isValidExternalId, isValidIamRoleArn } from './awsOnboarding.ts';
 import { guessContentType, isValidRegion } from './workspaceStore.ts';
 
-export class AwsBridge {
-  private cachedStatus: ConnectionStatus | null = null;
-  private lastCheckedMs = 0;
+/**
+ * Per-request, per-user cross-account AWS STS context.
+ * MyClearCloud NEVER executes S3, Cost Explorer, ECR, or App Runner calls against
+ * the server's own AWS credentials — every live AWS call MUST assume the signed-in
+ * user's own scoped IAM Role with their unique External ID.
+ */
+export interface AssumedAwsContext {
+  uid: string;
+  roleArn: string;
+  externalId: string;
+  region: AwsRegion;
+}
 
-  private hasConfiguredEnvCredentials(): boolean {
+interface ScopedAwsCredentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken: string;
+}
+
+interface CachedStsEntry {
+  credentials: ScopedAwsCredentials;
+  expiresAtMs: number;
+}
+
+const MAX_STS_CACHE_ENTRIES = 500;
+const STS_REFRESH_BUFFER_MS = 120_000; // Refresh 2 min before expiry
+
+function extractAccountIdFromRoleArn(roleArn: string): string {
+  const match = roleArn.match(/^arn:aws:iam::([0-9]{12}):role\//);
+  return match ? match[1] : 'connected';
+}
+
+function buildRoleSessionName(uid: string): string {
+  const safeUid = uid.replace(/[^a-zA-Z0-9_=,.@-]/g, '').slice(0, 42);
+  return `myclearcloud-${safeUid || 'session'}`;
+}
+
+export class AwsBridge {
+  // Short-lived in-memory temporary STS token cache strictly keyed by (uid, roleArn, externalId)
+  private readonly stsCache = new Map<string, CachedStsEntry>();
+
+  private hasConfiguredStsBrokerCredentials(): boolean {
     const hasKeys = Boolean(
       process.env.AWS_ACCESS_KEY_ID?.trim() && process.env.AWS_SECRET_ACCESS_KEY?.trim()
     );
@@ -44,61 +82,116 @@ export class AwsBridge {
     return fallback;
   }
 
-  public async getStatus(defaultRegion: AwsRegion): Promise<ConnectionStatus> {
-    const region = this.getConfiguredRegion(defaultRegion);
-    const now = Date.now();
-    if (this.cachedStatus && now - this.lastCheckedMs < 30_000) {
-      return { ...this.cachedStatus, region };
+  /**
+   * Resolves short-lived (15-minute) STS temporary credentials strictly for the
+   * caller's verified cross-account IAM Role + External ID.
+   * Never falls back to host/founder AWS credentials.
+   */
+  private async resolveAssumedCredentials(
+    ctx: AssumedAwsContext | null | undefined
+  ): Promise<ScopedAwsCredentials | null> {
+    if (!ctx || !this.hasConfiguredStsBrokerCredentials()) return null;
+    if (!ctx.uid || !isValidIamRoleArn(ctx.roleArn) || !isValidExternalId(ctx.externalId)) {
+      return null;
     }
 
-    if (!this.hasConfiguredEnvCredentials()) {
-      this.cachedStatus = {
-        mode: 'local-workspace',
-        region,
-        accountId: 'local-sandbox',
-        arn: null,
-        profileName: 'local-sandbox',
-        liveCapabilities: { s3: false, costExplorer: false, sts: false },
-      };
-      this.lastCheckedMs = now;
-      return this.cachedStatus;
+    const cacheKey = `${ctx.uid}:${ctx.roleArn}:${ctx.externalId}`;
+    const now = Date.now();
+    const cached = this.stsCache.get(cacheKey);
+    if (cached && cached.expiresAtMs - STS_REFRESH_BUFFER_MS > now) {
+      return cached.credentials;
     }
 
     try {
-      const sts = new STSClient({ region });
-      const identity = await sts.send(new GetCallerIdentityCommand({}));
-      this.cachedStatus = {
-        mode: 'aws-live',
-        region,
-        accountId: identity.Account || 'connected',
-        arn: identity.Arn || null,
-        profileName: process.env.AWS_PROFILE?.trim() || 'env-credentials',
-        liveCapabilities: { s3: true, costExplorer: true, sts: true },
+      const sts = new STSClient({ region: ctx.region });
+      const assumed = await sts.send(
+        new AssumeRoleCommand({
+          RoleArn: ctx.roleArn,
+          ExternalId: ctx.externalId,
+          RoleSessionName: buildRoleSessionName(ctx.uid),
+          DurationSeconds: 900, // 15-minute temporary session
+        })
+      );
+
+      const creds = assumed.Credentials;
+      if (!creds?.AccessKeyId || !creds.SecretAccessKey || !creds.SessionToken) {
+        return null;
+      }
+
+      const scoped: ScopedAwsCredentials = {
+        accessKeyId: creds.AccessKeyId,
+        secretAccessKey: creds.SecretAccessKey,
+        sessionToken: creds.SessionToken,
       };
-      this.lastCheckedMs = now;
-      return this.cachedStatus;
+      const expiresAtMs = creds.Expiration
+        ? creds.Expiration.getTime()
+        : now + 14 * 60 * 1000;
+
+      // Bound cache size to prevent unbounded memory growth
+      if (this.stsCache.size >= MAX_STS_CACHE_ENTRIES) {
+        const oldestKey = this.stsCache.keys().next().value;
+        if (oldestKey) this.stsCache.delete(oldestKey);
+      }
+      this.stsCache.set(cacheKey, { credentials: scoped, expiresAtMs });
+      return scoped;
     } catch {
-      this.cachedStatus = {
-        mode: 'local-workspace',
-        region,
-        accountId: 'local-sandbox',
-        arn: null,
-        profileName: 'local-sandbox',
-        liveCapabilities: { s3: false, costExplorer: false, sts: false },
-      };
-      this.lastCheckedMs = now;
-      return this.cachedStatus;
+      this.stsCache.delete(cacheKey);
+      return null;
     }
   }
 
-  public async listS3Buckets(region: AwsRegion): Promise<S3Bucket[] | null> {
-    if (!this.hasConfiguredEnvCredentials()) return null;
+  public async getStatus(
+    defaultRegion: AwsRegion,
+    ctx?: AssumedAwsContext | null
+  ): Promise<ConnectionStatus> {
+    const region = ctx?.region || this.getConfiguredRegion(defaultRegion);
+
+    // Without an authenticated user's own verified IAM Role, ALWAYS stay in Practice / Local mode.
+    // Never reveal or use the host/founder AWS account identity.
+    if (!ctx) {
+      return {
+        mode: 'local-workspace',
+        region,
+        accountId: 'local-sandbox',
+        arn: null,
+        profileName: 'local-sandbox',
+        liveCapabilities: { s3: false, costExplorer: false, sts: false },
+      };
+    }
+
+    const creds = await this.resolveAssumedCredentials(ctx);
+    if (!creds) {
+      return {
+        mode: 'local-workspace',
+        region,
+        accountId: 'local-sandbox',
+        arn: null,
+        profileName: 'local-sandbox',
+        liveCapabilities: { s3: false, costExplorer: false, sts: false },
+      };
+    }
+
+    return {
+      mode: 'aws-live',
+      region: ctx.region,
+      accountId: extractAccountIdFromRoleArn(ctx.roleArn),
+      arn: ctx.roleArn,
+      profileName: 'sts-assumed-role',
+      liveCapabilities: { s3: true, costExplorer: true, sts: true },
+    };
+  }
+
+  public async listS3Buckets(
+    ctx: AssumedAwsContext | null | undefined
+  ): Promise<S3Bucket[] | null> {
+    const credentials = await this.resolveAssumedCredentials(ctx);
+    if (!credentials || !ctx) return null;
     try {
-      const client = new S3Client({ region });
+      const client = new S3Client({ region: ctx.region, credentials });
       const res = await client.send(new ListBucketsCommand({}));
       return (res.Buckets || []).map((b) => ({
         name: b.Name || 'unnamed',
-        region,
+        region: ctx.region,
         createdAt: b.CreationDate ? b.CreationDate.toISOString() : new Date().toISOString(),
         publicAccess: 'private',
         corsEnabled: false,
@@ -111,9 +204,14 @@ export class AwsBridge {
     }
   }
 
-  public async createS3Bucket(name: string, region: AwsRegion): Promise<boolean> {
-    if (!this.hasConfiguredEnvCredentials()) return false;
-    const client = new S3Client({ region });
+  public async createS3Bucket(
+    name: string,
+    region: AwsRegion,
+    ctx: AssumedAwsContext | null | undefined
+  ): Promise<boolean> {
+    const credentials = await this.resolveAssumedCredentials(ctx);
+    if (!credentials) return false;
+    const client = new S3Client({ region, credentials });
     await client.send(
       new CreateBucketCommand({
         Bucket: name,
@@ -125,17 +223,25 @@ export class AwsBridge {
     return true;
   }
 
-  public async deleteS3Bucket(name: string, region: AwsRegion): Promise<boolean> {
-    if (!this.hasConfiguredEnvCredentials()) return false;
-    const client = new S3Client({ region });
+  public async deleteS3Bucket(
+    name: string,
+    ctx: AssumedAwsContext | null | undefined
+  ): Promise<boolean> {
+    const credentials = await this.resolveAssumedCredentials(ctx);
+    if (!credentials || !ctx) return false;
+    const client = new S3Client({ region: ctx.region, credentials });
     await client.send(new DeleteBucketCommand({ Bucket: name }));
     return true;
   }
 
-  public async listS3Objects(bucket: string, region: AwsRegion): Promise<S3ObjectItem[] | null> {
-    if (!this.hasConfiguredEnvCredentials()) return null;
+  public async listS3Objects(
+    bucket: string,
+    ctx: AssumedAwsContext | null | undefined
+  ): Promise<S3ObjectItem[] | null> {
+    const credentials = await this.resolveAssumedCredentials(ctx);
+    if (!credentials || !ctx) return null;
     try {
-      const client = new S3Client({ region });
+      const client = new S3Client({ region: ctx.region, credentials });
       const res = await client.send(new ListObjectsV2Command({ Bucket: bucket, MaxKeys: 200 }));
       return (res.Contents || []).map((obj) => {
         const key = obj.Key || '';
@@ -158,10 +264,11 @@ export class AwsBridge {
     bucket: string,
     key: string,
     body: Buffer,
-    region: AwsRegion
+    ctx: AssumedAwsContext | null | undefined
   ): Promise<boolean> {
-    if (!this.hasConfiguredEnvCredentials()) return false;
-    const client = new S3Client({ region });
+    const credentials = await this.resolveAssumedCredentials(ctx);
+    if (!credentials || !ctx) return false;
+    const client = new S3Client({ region: ctx.region, credentials });
     await client.send(
       new PutObjectCommand({
         Bucket: bucket,
@@ -173,9 +280,14 @@ export class AwsBridge {
     return true;
   }
 
-  public async deleteS3Object(bucket: string, key: string, region: AwsRegion): Promise<boolean> {
-    if (!this.hasConfiguredEnvCredentials()) return false;
-    const client = new S3Client({ region });
+  public async deleteS3Object(
+    bucket: string,
+    key: string,
+    ctx: AssumedAwsContext | null | undefined
+  ): Promise<boolean> {
+    const credentials = await this.resolveAssumedCredentials(ctx);
+    if (!credentials || !ctx) return false;
+    const client = new S3Client({ region: ctx.region, credentials });
     await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
     return true;
   }
@@ -184,22 +296,26 @@ export class AwsBridge {
     bucket: string,
     key: string,
     expiresInSeconds: number,
-    region: AwsRegion
+    ctx: AssumedAwsContext | null | undefined
   ): Promise<string | null> {
-    if (!this.hasConfiguredEnvCredentials()) return null;
-    const client = new S3Client({ region });
+    const credentials = await this.resolveAssumedCredentials(ctx);
+    if (!credentials || !ctx) return null;
+    const client = new S3Client({ region: ctx.region, credentials });
     const cmd = new GetObjectCommand({ Bucket: bucket, Key: key });
     return getSignedUrl(client, cmd, { expiresIn: expiresInSeconds });
   }
 
-  public async deployAppBoxToAws(params: {
-    slug: string;
-    region: AwsRegion;
-    port: number;
-    sizeTier: 'starter' | 'growth' | 'scale';
-    exposePublicUrl: boolean;
-    envVars: Record<string, string>;
-  }): Promise<{
+  public async deployAppBoxToAws(
+    params: {
+      slug: string;
+      region: AwsRegion;
+      port: number;
+      sizeTier: 'starter' | 'growth' | 'scale';
+      exposePublicUrl: boolean;
+      envVars: Record<string, string>;
+    },
+    ctx: AssumedAwsContext | null | undefined
+  ): Promise<{
     mode: 'aws-live' | 'local-workspace';
     deployed: boolean;
     serviceArn?: string;
@@ -207,12 +323,13 @@ export class AwsBridge {
     ecrRepoUri?: string;
     message: string;
   }> {
-    if (!this.hasConfiguredEnvCredentials()) {
+    const credentials = await this.resolveAssumedCredentials(ctx);
+    if (!credentials || !ctx) {
       return {
         mode: 'local-workspace',
         deployed: false,
         message:
-          'Running in Sandbox Preview — connect your cloud account or download the App Pack to launch directly onto AWS.',
+          'Running in Practice Mode — connect your own AWS account (Scoped Deploy role) or download the App Box Pack to launch live on AWS.',
       };
     }
 
@@ -221,7 +338,7 @@ export class AwsBridge {
     const memory = sizeTier === 'scale' ? '4096' : sizeTier === 'growth' ? '2048' : '1024';
 
     try {
-      const ecr = new ECRClient({ region });
+      const ecr = new ECRClient({ region, credentials });
       let ecrRepoUri: string | undefined;
       try {
         const desc = await ecr.send(new DescribeRepositoriesCommand({ repositoryNames: [slug] }));
@@ -236,7 +353,7 @@ export class AwsBridge {
         ecrRepoUri = created.repository?.repositoryUri;
       }
 
-      const appRunner = new AppRunnerClient({ region });
+      const appRunner = new AppRunnerClient({ region, credentials });
       const existing = await appRunner.send(new ListServicesCommand({ MaxResults: 20 }));
       const match = (existing.ServiceSummaryList || []).find((s) => s.ServiceName === slug);
       if (match && match.ServiceArn) {
@@ -281,7 +398,7 @@ export class AwsBridge {
         serviceArn: svc?.ServiceArn,
         serviceUrl: svc?.ServiceUrl ? `https://${svc.ServiceUrl}` : undefined,
         ecrRepoUri,
-        message: `Live AWS App Box created in ${region}. Push your custom code anytime with the downloadable App Pack.`,
+        message: `Live AWS App Box created in your AWS account (${region}). Push your custom code anytime with the downloadable App Pack.`,
       };
     } catch (err) {
       return {
@@ -290,7 +407,7 @@ export class AwsBridge {
         message:
           err instanceof Error
             ? `AWS launch paused: ${err.message}`
-            : 'Could not launch App Box to AWS right now.',
+            : 'Could not launch App Box to your AWS account right now.',
       };
     }
   }
@@ -298,16 +415,30 @@ export class AwsBridge {
   public async toggleAppBoxPowerOnAws(
     action: 'pause' | 'resume',
     serviceArn: string,
-    region: AwsRegion
+    region: AwsRegion,
+    ctx: AssumedAwsContext | null | undefined
   ): Promise<{ ok: boolean; message: string }> {
-    if (!this.hasConfiguredEnvCredentials()) {
-      return { ok: true, message: `App Box ${action === 'pause' ? 'paused' : 'woken'} in Sandbox Preview.` };
+    const credentials = await this.resolveAssumedCredentials(ctx);
+    if (!credentials || !ctx) {
+      return {
+        ok: true,
+        message: `App Box ${action === 'pause' ? 'paused' : 'woken'} in Practice Mode.`,
+      };
     }
     if (!serviceArn.startsWith('arn:aws:apprunner:')) {
       return { ok: false, message: 'Invalid AWS App Runner service ARN.' };
     }
+    // Verify the serviceArn belongs to the exact AWS account in the user's assumed role
+    const expectedAccountId = extractAccountIdFromRoleArn(ctx.roleArn);
+    const arnParts = serviceArn.split(':');
+    if (arnParts.length < 5 || arnParts[4] !== expectedAccountId) {
+      return {
+        ok: false,
+        message: 'Service ARN does not match your connected AWS account.',
+      };
+    }
     try {
-      const client = new AppRunnerClient({ region });
+      const client = new AppRunnerClient({ region, credentials });
       if (action === 'pause') {
         await client.send(new PauseServiceCommand({ ServiceArn: serviceArn }));
       } else {
@@ -325,13 +456,16 @@ export class AwsBridge {
     }
   }
 
-  public async getLiveCostSummary(): Promise<{
+  public async getLiveCostSummary(
+    ctx: AssumedAwsContext | null | undefined
+  ): Promise<{
     mtdSpendUsd: number;
     dailySeries: { date: string; spendUsd: number }[];
   } | null> {
-    if (!this.hasConfiguredEnvCredentials()) return null;
+    const credentials = await this.resolveAssumedCredentials(ctx);
+    if (!credentials) return null;
     try {
-      const ce = new CostExplorerClient({ region: 'us-east-1' });
+      const ce = new CostExplorerClient({ region: 'us-east-1', credentials });
       const now = new Date();
       const start = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
       const endDate = new Date(now.getTime() + 86400 * 1000);

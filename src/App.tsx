@@ -75,6 +75,7 @@ import {
   fetchServerStatus,
   readFileAsBase64,
   restoreBillingPurchase,
+  setActiveAwsRoleContext,
   toggleAppBoxPowerOnServer,
   updateServerBudget,
   updateServerRegion,
@@ -125,36 +126,68 @@ function timeNow(): string {
   });
 }
 
-function storageKeyForAccount(profile: AccountProfile): string {
-  return profile === 'dev-sandbox'
-    ? STUDIO_STORAGE_KEY
-    : `${STUDIO_STORAGE_KEY}_${profile}`;
+const FREE_LICENSE_FALLBACK: ServerLicenseStatus = {
+  planTier: 'free',
+  edition: 'Solo Free · Fair-Code Community',
+  licenseType: 'fair-code-community',
+  source: 'none',
+  provider: 'none',
+  licensee: null,
+  seats: 1,
+  expiresAt: null,
+  keyPreview: null,
+  envConfigured: false,
+  features: {
+    autoSleep: false,
+    multiAccount: false,
+    terraformExport: false,
+    teamApprovals: false,
+  },
+};
+
+function storageKeyForAccount(profile: AccountProfile, ownerUid?: string | null): string {
+  const scope = ownerUid ? `u_${ownerUid}` : 'guest';
+  return `${STUDIO_STORAGE_KEY}_${scope}_${profile}`;
 }
 
-function loadStudioState(profile: AccountProfile = 'dev-sandbox'): CanvasStudioState {
+function buildDefaultStudioForProfile(profile: AccountProfile): CanvasStudioState {
+  if (profile === 'staging-aws') {
+    return {
+      ...getAiRagTemplate('us-east-1'),
+      planTier: 'free',
+      accountProfile: 'staging-aws',
+      autoSleepPolicy: 'off',
+    };
+  }
+  if (profile === 'prod-aws') {
+    return {
+      ...getFullStackTemplate('us-east-1'),
+      planTier: 'free',
+      accountProfile: 'prod-aws',
+      monthlyBudgetCap: 80,
+      autoSleepPolicy: 'off',
+    };
+  }
+  return {
+    ...getFullStackTemplate('us-east-1'),
+    planTier: 'free',
+    accountProfile: 'dev-sandbox',
+    autoSleepPolicy: 'off',
+  };
+}
+
+function loadStudioState(
+  profile: AccountProfile = 'dev-sandbox',
+  ownerUid?: string | null
+): CanvasStudioState {
   try {
-    const raw = localStorage.getItem(storageKeyForAccount(profile));
+    const raw = localStorage.getItem(storageKeyForAccount(profile, ownerUid));
     if (!raw) {
-      if (profile === 'staging-aws') {
-        return {
-          ...getAiRagTemplate('us-east-1'),
-          planTier: 'free',
-          accountProfile: 'staging-aws',
-        };
-      }
-      if (profile === 'prod-aws') {
-        return {
-          ...getFullStackTemplate('us-east-1'),
-          planTier: 'free',
-          accountProfile: 'prod-aws',
-          monthlyBudgetCap: 80,
-        };
-      }
-      return getFullStackTemplate('us-east-1');
+      return buildDefaultStudioForProfile(profile);
     }
     const parsed = JSON.parse(raw) as Partial<CanvasStudioState>;
     if (!parsed || !Array.isArray(parsed.blocks) || !Array.isArray(parsed.wires)) {
-      return getFullStackTemplate('us-east-1');
+      return buildDefaultStudioForProfile(profile);
     }
     const isLegacyUnwiredFullStack =
       parsed.blocks.length === 5 &&
@@ -186,7 +219,7 @@ function loadStudioState(profile: AccountProfile = 'dev-sandbox'): CanvasStudioS
       cliHistory: Array.isArray(parsed.cliHistory) ? parsed.cliHistory : [],
     };
   } catch {
-    return getFullStackTemplate('us-east-1');
+    return buildDefaultStudioForProfile(profile);
   }
 }
 
@@ -294,6 +327,9 @@ export default function App() {
   const [awsConnectOpen, setAwsConnectOpen] = useState(false);
   const skipNextCloudSaveRef = useRef(false);
   const lastSavedSignatureRef = useRef<string>('');
+  const activeOwnerKeyRef = useRef<string>('guest');
+  const hydratedOwnerKeyRef = useRef<string | null>(null);
+  const authLoadSeqRef = useRef(0);
 
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
@@ -453,35 +489,9 @@ export default function App() {
     securityConfirm,
   ]);
 
-  // Load real server AWS status, Cost Explorer summary, and authoritative Billing/License status on mount
-  useEffect(() => {
-    let active = true;
-    const initBridge = async () => {
-      const [st, costs, billing] = await Promise.all([
-        fetchServerStatus(),
-        fetchServerCosts(),
-        fetchBillingStatus(),
-      ]);
-      if (!active) return;
-      if (st) setServerStatus(st);
-      if (costs) setServerCosts(costs);
-      let currentLic: ServerLicenseStatus | null = null;
-      if (billing) {
-        setBillingStatus(billing);
-        currentLic = billing.license;
-        setLicenseStatus(billing.license);
-        setStudio((prev) => ({
-          ...prev,
-          planTier: billing.license.planTier,
-          autoSleepPolicy: billing.license.planTier === 'free' ? 'off' : prev.autoSleepPolicy,
-        }));
-      }
-    };
-    initBridge();
-    return () => {
-      active = false;
-    };
-  }, []);
+  // Legacy mount-only billing fetch removed: billing, license, and workspace state now
+  // strictly hydrate per verified Firebase account inside onAuthStateChanged so switching
+  // accounts can never leak a previous user's email, plan tier, or workspace data.
 
   // Verify Dodo Payments checkout redirect once Firebase Auth session is restored
   useEffect(() => {
@@ -594,51 +604,142 @@ export default function App() {
     };
   }, [authReady, firebaseUser, studio.planTier]);
 
-  // Subscribe to Firebase Auth & hydrate Firestore cloud workspace + AWS role connections
+  // Subscribe to Firebase Auth & strictly isolate billing, license, workspace, and AWS roles per account
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      const seq = ++authLoadSeqRef.current;
+      const verifiedUser = user && user.emailVerified ? user : null;
+      const nextOwnerKey = verifiedUser ? verifiedUser.uid : 'guest';
+      const ownerChanged = nextOwnerKey !== activeOwnerKeyRef.current;
+
+      // Immediately clear previous account's sensitive & billing state before any async call
+      hydratedOwnerKeyRef.current = null;
+      activeOwnerKeyRef.current = nextOwnerKey;
       setFirebaseUser(user);
       setAuthReady(true);
 
-      if (!user || !user.emailVerified) {
+      if (ownerChanged) {
+        setLicenseStatus(FREE_LICENSE_FALLBACK);
+        setBillingStatus((prev) =>
+          prev ? { ...prev, license: FREE_LICENSE_FALLBACK } : null
+        );
         setCloudConnections([]);
+        setActiveAwsRoleContext(null);
+        setServerStatus(null);
+        setServerCosts(null);
+        setAwsLegalAccepted(false);
+        setSelectedBlockId(null);
+        setSelectedWireId(null);
+        setPastHistory([]);
+        setFutureHistory([]);
+        setTraceHops([]);
+        setActiveTraceBlockIds([]);
+        setErrorTraceBlockIds([]);
+        setActiveTraceWireIds([]);
+        skipNextCloudSaveRef.current = true;
+        lastSavedSignatureRef.current = '';
+        try {
+          sessionStorage.removeItem('clearcloud_pending_checkout_session');
+        } catch {
+          // Ignore storage restrictions
+        }
+      }
+
+      if (!verifiedUser) {
+        const guestStudio = loadStudioState('dev-sandbox', null);
+        skipNextCloudSaveRef.current = true;
+        lastSavedSignatureRef.current = '';
+        setStudio(guestStudio);
+        hydratedOwnerKeyRef.current = 'guest';
+        setCloudConnections([]);
+        setActiveAwsRoleContext(null);
         setCloudSyncState('idle');
+
+        const billing = await fetchBillingStatus();
+        if (authLoadSeqRef.current !== seq) return;
+        if (billing) {
+          setBillingStatus(billing);
+          setLicenseStatus(billing.license);
+        } else {
+          setLicenseStatus(FREE_LICENSE_FALLBACK);
+        }
         return;
       }
 
+      // Immediately replace workspace in memory with this user's isolated baseline so the
+      // prior account's blocks, secrets, or plan can never flash or auto-save into this account
+      const userBaseline = loadStudioState('dev-sandbox', verifiedUser.uid);
+      skipNextCloudSaveRef.current = true;
+      setStudio(userBaseline);
+
       try {
         setCloudSyncState('syncing');
-        await ensureUserProfile(user, studio.region);
-        const [cloudSnap, connections] = await Promise.all([
-          loadCloudWorkspace(user.uid, studio.accountProfile),
-          loadCloudAwsConnections(user.uid),
+        const [, billing, cloudSnap, connections] = await Promise.all([
+          ensureUserProfile(verifiedUser, userBaseline.region),
+          fetchBillingStatus(),
+          loadCloudWorkspace(verifiedUser.uid, 'dev-sandbox'),
+          loadCloudAwsConnections(verifiedUser.uid),
         ]);
+        if (authLoadSeqRef.current !== seq) return;
+
+        const verifiedLicense = billing?.license ?? FREE_LICENSE_FALLBACK;
+        const verifiedTier: PlanTier = verifiedLicense.planTier;
+        if (billing) {
+          setBillingStatus(billing);
+        }
+        setLicenseStatus(verifiedLicense);
         setCloudConnections(connections);
+
         if (cloudSnap) {
           const cleaned = stripPhantomSyncedBlocks(cloudSnap.blocks, cloudSnap.wires);
+          const nextAutoSleep: AutoSleepPolicy =
+            verifiedTier === 'free' ? 'off' : cloudSnap.autoSleepPolicy;
           if (cleaned.removedCount === 0) {
             skipNextCloudSaveRef.current = true;
             lastSavedSignatureRef.current = JSON.stringify({
               accountProfile: cloudSnap.accountProfile,
               region: cloudSnap.region,
               monthlyBudgetCap: cloudSnap.monthlyBudgetCap,
-              autoSleepPolicy: cloudSnap.autoSleepPolicy,
+              autoSleepPolicy: nextAutoSleep,
               blocks: cleaned.blocks,
               wires: cleaned.wires,
             });
           }
           setStudio((prev) => ({
             ...prev,
+            accountProfile: 'dev-sandbox',
+            planTier: verifiedTier,
             region: cloudSnap.region,
             monthlyBudgetCap: cloudSnap.monthlyBudgetCap,
-            autoSleepPolicy: prev.planTier === 'free' ? 'off' : cloudSnap.autoSleepPolicy,
+            autoSleepPolicy: nextAutoSleep,
             blocks: cleaned.blocks,
             wires: cleaned.wires,
           }));
           fitBlocksToViewport(cleaned.blocks);
+        } else {
+          skipNextCloudSaveRef.current = true;
+          lastSavedSignatureRef.current = JSON.stringify({
+            accountProfile: 'dev-sandbox',
+            region: userBaseline.region,
+            monthlyBudgetCap: userBaseline.monthlyBudgetCap,
+            autoSleepPolicy: 'off',
+            blocks: userBaseline.blocks,
+            wires: userBaseline.wires,
+          });
+          setStudio({
+            ...userBaseline,
+            accountProfile: 'dev-sandbox',
+            planTier: verifiedTier,
+            autoSleepPolicy: 'off',
+          });
+          fitBlocksToViewport(userBaseline.blocks);
         }
+
+        hydratedOwnerKeyRef.current = verifiedUser.uid;
         setCloudSyncState('synced');
       } catch {
+        if (authLoadSeqRef.current !== seq) return;
+        hydratedOwnerKeyRef.current = verifiedUser.uid;
         setCloudSyncState('error');
       }
     });
@@ -646,9 +747,38 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Debounced Firestore cloud workspace save (never writes on individual drag frames)
+  // Keep per-user AWS STS Role context strictly in sync with the active profile & signed-in user
+  useEffect(() => {
+    const activeConn =
+      firebaseUser && firebaseUser.emailVerified
+        ? cloudConnections.find((c) => c.accountProfile === studio.accountProfile)
+        : undefined;
+
+    if (activeConn && activeConn.roleArn && activeConn.externalId) {
+      setActiveAwsRoleContext({
+        roleArn: activeConn.roleArn,
+        externalId: activeConn.externalId,
+        region: activeConn.region || studio.region,
+      });
+    } else {
+      setActiveAwsRoleContext(null);
+    }
+
+    let cancelled = false;
+    void Promise.all([fetchServerStatus(), fetchServerCosts()]).then(([st, costs]) => {
+      if (cancelled) return;
+      if (st) setServerStatus(st);
+      if (costs) setServerCosts(costs);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser, cloudConnections, studio.accountProfile, studio.region]);
+
+  // Debounced Firestore cloud workspace save (never writes on individual drag frames or mid-account-switch)
   useEffect(() => {
     if (!authReady || !firebaseUser || !firebaseUser.emailVerified) return;
+    if (hydratedOwnerKeyRef.current !== firebaseUser.uid) return;
 
     const signature = JSON.stringify({
       accountProfile: studio.accountProfile,
@@ -666,10 +796,12 @@ export default function App() {
     }
     if (signature === lastSavedSignatureRef.current) return;
 
+    const targetUid = firebaseUser.uid;
     const timer = window.setTimeout(async () => {
+      if (hydratedOwnerKeyRef.current !== targetUid) return;
       try {
         setCloudSyncState('syncing');
-        await saveCloudWorkspace(firebaseUser.uid, studio);
+        await saveCloudWorkspace(targetUid, studio);
         lastSavedSignatureRef.current = signature;
         setCloudSyncState('synced');
       } catch {
@@ -700,12 +832,18 @@ export default function App() {
   }, [workspaceMode]);
 
   useEffect(() => {
+    const ownerUid = firebaseUser && firebaseUser.emailVerified ? firebaseUser.uid : null;
+    const ownerKey = ownerUid ?? 'guest';
+    if (hydratedOwnerKeyRef.current !== ownerKey) return;
     try {
-      localStorage.setItem(storageKeyForAccount(studio.accountProfile), JSON.stringify(studio));
+      localStorage.setItem(
+        storageKeyForAccount(studio.accountProfile, ownerUid),
+        JSON.stringify(studio)
+      );
     } catch {
       // Ignore storage errors
     }
-  }, [studio]);
+  }, [studio, firebaseUser]);
 
   useEffect(() => {
     if (!toast) return;
@@ -1751,7 +1889,8 @@ export default function App() {
   // Pro Automation: Multi-Account Environment Switcher (Prod requires manual confirmation)
   const performSwitchAccountProfile = async (nextProfile: AccountProfile) => {
     const meta = ACCOUNT_PROFILES.find((a) => a.id === nextProfile);
-    const loaded = loadStudioState(nextProfile);
+    const ownerUid = firebaseUser && firebaseUser.emailVerified ? firebaseUser.uid : null;
+    const loaded = loadStudioState(nextProfile, ownerUid);
     let nextState: CanvasStudioState = {
       ...loaded,
       planTier: studio.planTier,
@@ -1893,8 +2032,18 @@ export default function App() {
   const handleSignOut = async () => {
     setAuthBusy(true);
     try {
+      setActiveAwsRoleContext(null);
+      setLicenseStatus(FREE_LICENSE_FALLBACK);
+      setBillingStatus((prev) =>
+        prev ? { ...prev, license: FREE_LICENSE_FALLBACK } : null
+      );
+      try {
+        sessionStorage.removeItem('clearcloud_pending_checkout_session');
+      } catch {
+        // Ignore storage restrictions
+      }
       await signOutAccount();
-      setToast('Signed out — continuing with local workspace');
+      setToast('Signed out — session and account data cleared');
     } finally {
       setAuthBusy(false);
     }
@@ -1911,7 +2060,15 @@ export default function App() {
       await ensureUserProfile(firebaseUser, payload.region);
       await saveCloudAwsConnection(firebaseUser.uid, payload);
       const refreshed = await loadCloudAwsConnections(firebaseUser.uid);
+      setActiveAwsRoleContext({
+        roleArn: payload.roleArn,
+        externalId: payload.externalId,
+        region: payload.region,
+      });
       setCloudConnections(refreshed);
+      const [st, costs] = await Promise.all([fetchServerStatus(), fetchServerCosts()]);
+      if (st) setServerStatus(st);
+      if (costs) setServerCosts(costs);
       setToast(`Saved scoped IAM Role for ${payload.label}`);
     } else {
       setCloudConnections((prev) => [

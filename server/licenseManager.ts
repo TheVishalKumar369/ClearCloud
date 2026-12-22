@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 export type LicensedTier = 'free' | 'pro' | 'team';
 export type LicenseProvider = 'none' | 'env' | 'license_key' | 'dodo';
@@ -37,8 +39,27 @@ export interface LicenseActivationResult {
   status: ServerLicenseStatus;
 }
 
+interface StoredLicenseEntry {
+  payload: SignedLicensePayload;
+  token: string;
+  source: 'env' | 'runtime';
+  provider: LicenseProvider;
+  keyPreview: string;
+}
+
 const TOKEN_PREFIX = 'CC1';
 const MAX_KEY_LENGTH = 1024;
+const MAX_STORED_LICENSES = 5000;
+const DATA_ROOT = path.resolve(process.cwd(), 'data');
+const LICENSES_FILE = path.join(DATA_ROOT, 'licenses.json');
+
+function normalizeEmail(raw: string | null | undefined): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+function isValidEmailAddress(email: string): boolean {
+  return email.length >= 3 && email.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
 
 export function signLicensePayload(payload: SignedLicensePayload, secret: Buffer | string): string {
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
@@ -150,14 +171,70 @@ function buildKeyPreview(key: string): string {
   return `${trimmed.slice(0, 10)}...${trimmed.slice(-6)}`;
 }
 
+export function buildFreeLicenseStatus(): ServerLicenseStatus {
+  return {
+    planTier: 'free',
+    edition: 'Solo Free · Fair-Code Community',
+    licenseType: 'fair-code-community',
+    source: 'none',
+    provider: 'none',
+    licensee: null,
+    seats: 1,
+    expiresAt: null,
+    keyPreview: null,
+    envConfigured: false,
+    features: {
+      autoSleep: false,
+      multiAccount: false,
+      terraformExport: false,
+      teamApprovals: false,
+    },
+  };
+}
+
+function buildStatusFromEntry(entry: StoredLicenseEntry): ServerLicenseStatus {
+  const tier: LicensedTier = entry.payload.tier;
+  const isProOrTeam = tier === 'pro' || tier === 'team';
+
+  return {
+    planTier: tier,
+    edition:
+      tier === 'team'
+        ? 'Team & Agency (Verified)'
+        : tier === 'pro'
+          ? 'Pro Automation (Verified)'
+          : 'Solo Free · Fair-Code Community',
+    licenseType: isProOrTeam ? 'commercial-key' : 'fair-code-community',
+    source: entry.source,
+    provider: entry.provider,
+    licensee: entry.payload.licensee,
+    seats: entry.payload.seats,
+    expiresAt: new Date(entry.payload.exp).toISOString(),
+    keyPreview: entry.keyPreview,
+    envConfigured: entry.source === 'env',
+    features: {
+      autoSleep: isProOrTeam,
+      multiAccount: isProOrTeam,
+      terraformExport: isProOrTeam,
+      teamApprovals: tier === 'team',
+    },
+  };
+}
+
+/**
+ * Multi-tenant commercial license manager.
+ * Every entitlement is strictly keyed and verified per authenticated user email so one
+ * account's subscription or email NEVER leaks to another user or signed-out visitor.
+ */
 export class LicenseManager {
   private readonly signingSecret: Buffer;
   private readonly envSecretConfigured: boolean;
 
-  private activePayload: SignedLicensePayload | null = null;
-  private activeSource: 'none' | 'env' | 'runtime' = 'none';
-  private activeProvider: LicenseProvider = 'none';
-  private activeKeyPreview: string | null = null;
+  // Optional env-configured license, still strictly bound to its own licensee email
+  private readonly envLicenseEntry: StoredLicenseEntry | null = null;
+
+  // Per-account runtime commercial licenses keyed strictly by normalized email
+  private readonly userLicenses = new Map<string, StoredLicenseEntry>();
 
   constructor() {
     const envSecret = (process.env.CLEARCLOUD_LICENSE_SIGNING_SECRET || '').trim();
@@ -170,113 +247,205 @@ export class LicenseManager {
     if (envKey) {
       const verified = verifyLicenseKey(envKey, this.signingSecret);
       if (verified.valid) {
-        this.activePayload = verified.payload;
-        this.activeSource = 'env';
-        this.activeProvider = 'env';
-        this.activeKeyPreview = buildKeyPreview(envKey);
+        this.envLicenseEntry = {
+          payload: verified.payload,
+          token: envKey,
+          source: 'env',
+          provider: 'env',
+          keyPreview: buildKeyPreview(envKey),
+        };
       } else {
         console.warn(`[ClearCloud License] Ignoring CLEARCLOUD_LICENSE_KEY: ${verified.error}`);
       }
     }
+
+    this.loadPersistedLicenses();
   }
 
-  getStatus(): ServerLicenseStatus {
-    // Re-check expiration dynamically on every read
-    if (this.activePayload && Date.now() > this.activePayload.exp) {
-      this.activePayload = null;
-      this.activeSource = 'none';
-      this.activeProvider = 'none';
-      this.activeKeyPreview = null;
+  private loadPersistedLicenses(): void {
+    if (!this.envSecretConfigured) return;
+    try {
+      if (!fs.existsSync(LICENSES_FILE)) return;
+      const raw = fs.readFileSync(LICENSES_FILE, 'utf-8');
+      const parsed = JSON.parse(raw) as Record<
+        string,
+        { token?: string; provider?: LicenseProvider }
+      >;
+      if (!parsed || typeof parsed !== 'object') return;
+      for (const [emailKey, record] of Object.entries(parsed)) {
+        const cleanEmail = normalizeEmail(emailKey);
+        if (!cleanEmail || !record?.token) continue;
+        const verified = verifyLicenseKey(record.token, this.signingSecret);
+        if (!verified.valid) continue;
+        if (normalizeEmail(verified.payload.licensee) !== cleanEmail) continue;
+        const provider: LicenseProvider =
+          record.provider === 'dodo' || record.provider === 'license_key'
+            ? record.provider
+            : 'dodo';
+        this.userLicenses.set(cleanEmail, {
+          payload: verified.payload,
+          token: record.token,
+          source: 'runtime',
+          provider,
+          keyPreview: buildKeyPreview(record.token),
+        });
+      }
+    } catch {
+      // Ignore corrupt or missing local license cache; Dodo Restore Purchase can always re-hydrate
+    }
+  }
+
+  private persistLicenses(): void {
+    if (!this.envSecretConfigured) return;
+    try {
+      fs.mkdirSync(DATA_ROOT, { recursive: true });
+      const serializable: Record<string, { token: string; provider: LicenseProvider }> = {};
+      const now = Date.now();
+      for (const [emailKey, entry] of this.userLicenses.entries()) {
+        if (entry.payload.exp > now) {
+          serializable[emailKey] = {
+            token: entry.token,
+            provider: entry.provider,
+          };
+        }
+      }
+      fs.writeFileSync(LICENSES_FILE, JSON.stringify(serializable, null, 2), 'utf-8');
+    } catch {
+      // Non-fatal if filesystem is read-only
+    }
+  }
+
+  /**
+   * Returns the authoritative license status strictly for the verified signed-in email.
+   * Unauthenticated callers (email === null) ALWAYS receive Solo Free with licensee: null.
+   */
+  getStatusForEmail(email: string | null | undefined): ServerLicenseStatus {
+    const cleanEmail = normalizeEmail(email);
+    if (!cleanEmail || !isValidEmailAddress(cleanEmail)) {
+      return buildFreeLicenseStatus();
     }
 
-    const tier: LicensedTier = this.activePayload?.tier ?? 'free';
-    const isProOrTeam = tier === 'pro' || tier === 'team';
+    const runtimeEntry = this.userLicenses.get(cleanEmail);
+    if (runtimeEntry) {
+      if (Date.now() > runtimeEntry.payload.exp) {
+        this.userLicenses.delete(cleanEmail);
+        this.persistLicenses();
+      } else {
+        return buildStatusFromEntry(runtimeEntry);
+      }
+    }
 
-    return {
-      planTier: tier,
-      edition:
-        tier === 'team'
-          ? 'Team & Agency (Verified)'
-          : tier === 'pro'
-            ? 'Pro Automation (Verified)'
-            : 'Solo Free · Fair-Code Community',
-      licenseType: isProOrTeam ? 'commercial-key' : 'fair-code-community',
-      source: this.activeSource,
-      provider: this.activeProvider,
-      licensee: this.activePayload?.licensee ?? null,
-      seats: this.activePayload?.seats ?? 1,
-      expiresAt: this.activePayload ? new Date(this.activePayload.exp).toISOString() : null,
-      keyPreview: this.activeKeyPreview,
-      envConfigured: this.activeSource === 'env',
-      features: {
-        autoSleep: isProOrTeam,
-        multiAccount: isProOrTeam,
-        terraformExport: isProOrTeam,
-        teamApprovals: tier === 'team',
-      },
-    };
+    if (
+      this.envLicenseEntry &&
+      Date.now() <= this.envLicenseEntry.payload.exp &&
+      normalizeEmail(this.envLicenseEntry.payload.licensee) === cleanEmail
+    ) {
+      return buildStatusFromEntry(this.envLicenseEntry);
+    }
+
+    return buildFreeLicenseStatus();
   }
 
-  activateKey(rawKey: string, provider: LicenseProvider = 'license_key'): LicenseActivationResult {
+  activateKeyForEmail(
+    rawKey: string,
+    accountEmail: string,
+    provider: LicenseProvider = 'license_key'
+  ): LicenseActivationResult {
+    const cleanEmail = normalizeEmail(accountEmail);
+    if (!isValidEmailAddress(cleanEmail)) {
+      return {
+        ok: false,
+        error: 'A verified account email is required to activate a license key.',
+        status: buildFreeLicenseStatus(),
+      };
+    }
+
     const verified = verifyLicenseKey(rawKey, this.signingSecret);
     if (!verified.valid) {
       return {
         ok: false,
         error: verified.error,
-        status: this.getStatus(),
+        status: this.getStatusForEmail(cleanEmail),
       };
     }
 
-    this.activePayload = verified.payload;
-    this.activeSource = 'runtime';
-    this.activeProvider = provider;
-    this.activeKeyPreview = buildKeyPreview(rawKey);
+    // Strict account binding: prevent activating another user's license key on a different account
+    if (normalizeEmail(verified.payload.licensee) !== cleanEmail) {
+      return {
+        ok: false,
+        error: 'This license key is registered to a different account email.',
+        status: this.getStatusForEmail(cleanEmail),
+      };
+    }
+
+    if (this.userLicenses.size >= MAX_STORED_LICENSES && !this.userLicenses.has(cleanEmail)) {
+      const oldestKey = this.userLicenses.keys().next().value;
+      if (oldestKey) this.userLicenses.delete(oldestKey);
+    }
+
+    this.userLicenses.set(cleanEmail, {
+      payload: verified.payload,
+      token: rawKey.trim(),
+      source: 'runtime',
+      provider,
+      keyPreview: buildKeyPreview(rawKey),
+    });
+    this.persistLicenses();
+
     return {
       ok: true,
-      status: this.getStatus(),
+      status: this.getStatusForEmail(cleanEmail),
     };
   }
 
-  deactivate(): LicenseActivationResult {
-    if (this.activeSource === 'env') {
+  deactivateForEmail(accountEmail: string): LicenseActivationResult {
+    const cleanEmail = normalizeEmail(accountEmail);
+    if (!cleanEmail) {
       return {
         ok: false,
-        error:
-          'License is pinned via CLEARCLOUD_LICENSE_KEY in server environment variables. Remove it and restart to revert to Solo Free.',
-        status: this.getStatus(),
+        error: 'Account email is required to deactivate a subscription.',
+        status: buildFreeLicenseStatus(),
       };
     }
-    this.activePayload = null;
-    this.activeSource = 'none';
-    this.activeProvider = 'none';
-    this.activeKeyPreview = null;
+
+    this.userLicenses.delete(cleanEmail);
+    this.persistLicenses();
+
     return {
       ok: true,
-      status: this.getStatus(),
+      status: this.getStatusForEmail(cleanEmail),
     };
   }
 
   /**
-   * Issues and activates a signed commercial CC1 license key strictly after a verified
-   * billing checkout or signed Dodo Payments webhook event.
+   * Issues and activates a signed commercial CC1 license key strictly scoped to one verified
+   * customer email after a confirmed billing checkout or signed Dodo Payments webhook event.
    */
-  issueAndActivateCommercialLicense(
+  issueAndActivateCommercialLicenseForEmail(
     tier: 'pro' | 'team',
-    licensee: string,
+    customerEmail: string,
     durationDays = 35,
     provider: 'dodo' = 'dodo'
   ): LicenseActivationResult {
+    const cleanEmail = normalizeEmail(customerEmail);
+    if (!isValidEmailAddress(cleanEmail)) {
+      return {
+        ok: false,
+        error: 'A valid customer email is required to issue a commercial license.',
+        status: buildFreeLicenseStatus(),
+      };
+    }
+
     const now = Date.now();
-    const cleanLicensee = licensee.trim().slice(0, 120) || 'customer@clearcloud.dev';
     const payload: SignedLicensePayload = {
       v: 1,
       tier,
-      licensee: cleanLicensee,
+      licensee: cleanEmail.slice(0, 120),
       seats: tier === 'team' ? 5 : 1,
       iat: now,
       exp: now + Math.max(1, durationDays) * 24 * 60 * 60 * 1000,
     };
     const signed = signLicensePayload(payload, this.signingSecret);
-    return this.activateKey(signed, provider);
+    return this.activateKeyForEmail(signed, cleanEmail, provider);
   }
 }
