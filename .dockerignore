@@ -5,6 +5,6 @@ dist
 .env.*
 !.env.example
 .clouddock-data
-data
+/data
 .aistudio
 *.log
