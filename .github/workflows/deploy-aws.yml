@@ -1,0 +1,56 @@
+name: Build & Deploy MyClearCloud to AWS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: myclearcloud
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via GitHub OIDC (zero static keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image to Amazon ECR
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          LATEST_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:latest"
+          docker build --platform linux/amd64 -t "${IMAGE_URI}" -t "${LATEST_URI}" .
+          docker push "${IMAGE_URI}"
+          docker push "${LATEST_URI}"
+          echo "image=${IMAGE_URI}" >> "${GITHUB_OUTPUT}"
+          echo "Pushed image: ${IMAGE_URI}"
+
+      - name: Roll out new image to Amazon ECS Express Mode (optional)
+        if: ${{ secrets.ECS_EXPRESS_SERVICE_ARN != '' }}
+        env:
+          ECS_EXPRESS_SERVICE_ARN: ${{ secrets.ECS_EXPRESS_SERVICE_ARN }}
+          IMAGE_URI: ${{ steps.build-image.outputs.image }}
+        run: |
+          aws ecs update-express-gateway-service \
+            --service-arn "${ECS_EXPRESS_SERVICE_ARN}" \
+            --primary-container "{\"image\":\"${IMAGE_URI}\",\"containerPort\":3000}"
