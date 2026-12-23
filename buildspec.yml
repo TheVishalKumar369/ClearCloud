@@ -34,11 +34,28 @@ phases:
       - echo "Pushed ${ECR_URI}:${IMAGE_TAG} and ${ECR_URI}:latest"
       - |
         if [ -n "${ECS_EXPRESS_SERVICE_ARN:-}" ]; then
+          echo "Fetching current ECS Express Mode config to preserve environment variables..."
+          aws ecs describe-express-gateway-service \
+            --region "${AWS_REGION}" \
+            --service-arn "${ECS_EXPRESS_SERVICE_ARN}" \
+            --output json > /tmp/ecs-service.json
+          PRIMARY_CONTAINER="$(NEW_IMAGE_URI="${ECR_URI}:${IMAGE_TAG}" python3 -c '
+        import json, os
+        data = json.load(open("/tmp/ecs-service.json"))
+        configs = data.get("service", {}).get("activeConfigurations", [])
+        if not configs:
+            raise SystemExit("No activeConfigurations found on ECS Express service")
+        latest = sorted(configs, key=lambda c: str(c.get("createdAt", "")))[-1]
+        pc = dict(latest.get("primaryContainer", {}))
+        pc["image"] = os.environ["NEW_IMAGE_URI"]
+        pc.setdefault("containerPort", 3000)
+        print(json.dumps(pc))
+        ')"
           echo "Triggering zero-downtime update on Amazon ECS Express Mode..."
           aws ecs update-express-gateway-service \
             --region "${AWS_REGION}" \
             --service-arn "${ECS_EXPRESS_SERVICE_ARN}" \
-            --primary-container "{\"image\":\"${ECR_URI}:${IMAGE_TAG}\",\"containerPort\":3000}"
+            --primary-container "${PRIMARY_CONTAINER}"
         else
-          echo "Image is ready in ECR! Once your ECS Express Mode service is created, set ECS_EXPRESS_SERVICE_ARN in CodeBuild for automatic deploys."
+          echo "Image is ready in ECR! Set ECS_EXPRESS_SERVICE_ARN in CodeBuild (not ECS) for automatic deploys."
         fi
