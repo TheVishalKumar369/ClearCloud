@@ -26,7 +26,7 @@ function getAwsRoleContextHeaders(): Record<string, string> {
 async function getFirebaseAuthHeaders(
   includeContentType = true
 ): Promise<Record<string, string> | null> {
-  const user = auth.currentUser;
+  const user = auth?.currentUser ?? null;
   if (!user || !user.emailVerified) return null;
   try {
     const token = await user.getIdToken();
@@ -270,7 +270,7 @@ export function readFileAsBase64(file: File): Promise<string> {
 export interface ServerLicenseStatus {
   planTier: 'free' | 'pro' | 'team';
   edition: string;
-  licenseType: 'fair-code-community' | 'commercial-key';
+  licenseType: 'open-source-apache-2.0' | 'fair-code-community' | 'commercial-key';
   source: 'none' | 'env' | 'runtime';
   provider: 'none' | 'env' | 'license_key' | 'dodo';
   licensee: string | null;

@@ -17,7 +17,7 @@ export interface SignedLicensePayload {
 export interface ServerLicenseStatus {
   planTier: LicensedTier;
   edition: string;
-  licenseType: 'fair-code-community' | 'commercial-key';
+  licenseType: 'open-source-apache-2.0' | 'fair-code-community' | 'commercial-key';
   source: 'none' | 'env' | 'runtime';
   provider: LicenseProvider;
   licensee: string | null;
@@ -171,10 +171,35 @@ function buildKeyPreview(key: string): string {
   return `${trimmed.slice(0, 10)}...${trimmed.slice(-6)}`;
 }
 
+export function isCommercialLicensingEnforced(): boolean {
+  return process.env.CLEARCLOUD_ENFORCE_COMMERCIAL_LICENSING === 'true';
+}
+
 export function buildFreeLicenseStatus(): ServerLicenseStatus {
+  if (!isCommercialLicensingEnforced()) {
+    return {
+      planTier: 'team',
+      edition: 'Open Source Edition · Apache 2.0',
+      licenseType: 'open-source-apache-2.0',
+      source: 'none',
+      provider: 'none',
+      licensee: null,
+      seats: 99,
+      expiresAt: null,
+      keyPreview: null,
+      envConfigured: false,
+      features: {
+        autoSleep: true,
+        multiAccount: true,
+        terraformExport: true,
+        teamApprovals: true,
+      },
+    };
+  }
+
   return {
     planTier: 'free',
-    edition: 'Solo Free · Fair-Code Community',
+    edition: 'Solo Free · Community',
     licenseType: 'fair-code-community',
     source: 'none',
     provider: 'none',

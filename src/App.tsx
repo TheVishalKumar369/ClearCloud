@@ -87,6 +87,7 @@ import {
   CloudAwsConnectionRecord,
   auth,
   ensureUserProfile,
+  isFirebaseConfigured,
   loadCloudAwsConnections,
   loadCloudWorkspace,
   saveCloudAwsConnection,
@@ -127,21 +128,21 @@ function timeNow(): string {
 }
 
 const FREE_LICENSE_FALLBACK: ServerLicenseStatus = {
-  planTier: 'free',
-  edition: 'Solo Free · Fair-Code Community',
-  licenseType: 'fair-code-community',
+  planTier: 'team',
+  edition: 'Open Source Edition · Apache 2.0',
+  licenseType: 'open-source-apache-2.0',
   source: 'none',
   provider: 'none',
   licensee: null,
-  seats: 1,
+  seats: 99,
   expiresAt: null,
   keyPreview: null,
   envConfigured: false,
   features: {
-    autoSleep: false,
-    multiAccount: false,
-    terraformExport: false,
-    teamApprovals: false,
+    autoSleep: true,
+    multiAccount: true,
+    terraformExport: true,
+    teamApprovals: true,
   },
 };
 
@@ -154,7 +155,7 @@ function buildDefaultStudioForProfile(profile: AccountProfile): CanvasStudioStat
   if (profile === 'staging-aws') {
     return {
       ...getAiRagTemplate('us-east-1'),
-      planTier: 'free',
+      planTier: 'team',
       accountProfile: 'staging-aws',
       autoSleepPolicy: 'off',
     };
@@ -162,7 +163,7 @@ function buildDefaultStudioForProfile(profile: AccountProfile): CanvasStudioStat
   if (profile === 'prod-aws') {
     return {
       ...getFullStackTemplate('us-east-1'),
-      planTier: 'free',
+      planTier: 'team',
       accountProfile: 'prod-aws',
       monthlyBudgetCap: 80,
       autoSleepPolicy: 'off',
@@ -170,7 +171,7 @@ function buildDefaultStudioForProfile(profile: AccountProfile): CanvasStudioStat
   }
   return {
     ...getFullStackTemplate('us-east-1'),
-    planTier: 'free',
+    planTier: 'team',
     accountProfile: 'dev-sandbox',
     autoSleepPolicy: 'off',
   };
@@ -210,10 +211,10 @@ function loadStudioState(
     return {
       region: parsed.region ?? 'us-east-1',
       monthlyBudgetCap: parsed.monthlyBudgetCap ?? 30,
-      // Always start on Solo Free until server verifies active subscription or license key
-      planTier: 'free',
+      // Hydrate plan tier from server entitlement; defaults to Open Source Edition when unlocked
+      planTier: FREE_LICENSE_FALLBACK.planTier,
       accountProfile: parsed.accountProfile ?? profile,
-      autoSleepPolicy: 'off',
+      autoSleepPolicy: parsed.autoSleepPolicy ?? 'off',
       blocks: cleaned.blocks,
       wires: cleaned.wires,
       cliHistory: Array.isArray(parsed.cliHistory) ? parsed.cliHistory : [],
@@ -604,8 +605,31 @@ export default function App() {
     };
   }, [authReady, firebaseUser, studio.planTier]);
 
-  // Subscribe to Firebase Auth & strictly isolate billing, license, workspace, and AWS roles per account
+  // Subscribe to Firebase Auth when configured; otherwise run cleanly in Zero-Config Local Open-Source Mode
   useEffect(() => {
+    if (!auth) {
+      let active = true;
+      const guestStudio = loadStudioState('dev-sandbox', null);
+      activeOwnerKeyRef.current = 'guest';
+      hydratedOwnerKeyRef.current = 'guest';
+      skipNextCloudSaveRef.current = true;
+      setStudio(guestStudio);
+      setFirebaseUser(null);
+      setAuthReady(true);
+      setCloudSyncState('idle');
+
+      void fetchBillingStatus().then((billing) => {
+        if (!active) return;
+        const resolved = billing?.license ?? FREE_LICENSE_FALLBACK;
+        if (billing) setBillingStatus(billing);
+        setLicenseStatus(resolved);
+        setStudio((prev) => ({ ...prev, planTier: resolved.planTier }));
+      });
+      return () => {
+        active = false;
+      };
+    }
+
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       const seq = ++authLoadSeqRef.current;
       const verifiedUser = user && user.emailVerified ? user : null;
@@ -657,12 +681,12 @@ export default function App() {
 
         const billing = await fetchBillingStatus();
         if (authLoadSeqRef.current !== seq) return;
+        const resolved = billing?.license ?? FREE_LICENSE_FALLBACK;
         if (billing) {
           setBillingStatus(billing);
-          setLicenseStatus(billing.license);
-        } else {
-          setLicenseStatus(FREE_LICENSE_FALLBACK);
         }
+        setLicenseStatus(resolved);
+        setStudio((prev) => ({ ...prev, planTier: resolved.planTier }));
         return;
       }
 
@@ -2018,6 +2042,10 @@ export default function App() {
   };
 
   const handleGoogleSignIn = async () => {
+    if (!isFirebaseConfigured) {
+      setToast('Running in Local Open-Source Mode — workspace saves automatically in your browser');
+      return;
+    }
     setAuthBusy(true);
     try {
       const user = await signInWithGoogle();
@@ -2606,7 +2634,13 @@ export default function App() {
             >
               <span>Pricing</span>
               <span className="text-xs font-medium text-orange-700 dark:text-orange-400">
-                {studio.planTier === 'free' ? 'Solo Free' : studio.planTier === 'pro' ? 'Pro' : 'Team'}
+                {licenseStatus?.licenseType === 'open-source-apache-2.0'
+                  ? 'Open Source'
+                  : studio.planTier === 'free'
+                    ? 'Solo Free'
+                    : studio.planTier === 'pro'
+                      ? 'Pro'
+                      : 'Team'}
               </span>
             </button>
             <button

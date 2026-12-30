@@ -1,5 +1,6 @@
-import { initializeApp } from 'firebase/app';
+import { FirebaseOptions, initializeApp } from 'firebase/app';
 import {
+  Auth,
   GoogleAuthProvider,
   User,
   getAuth,
@@ -7,6 +8,7 @@ import {
   signOut,
 } from 'firebase/auth';
 import {
+  Firestore,
   collection,
   doc,
   getDoc,
@@ -20,7 +22,6 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   AccountProfile,
   AutoSleepPolicy,
@@ -30,11 +31,60 @@ import type {
   CanvasWire,
 } from '../types/canvas';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
-export const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({ prompt: 'select_account' });
+interface FirebaseAppletConfig extends FirebaseOptions {
+  firestoreDatabaseId?: string;
+}
+
+// Optional zero-config resolution: loads firebase-applet-config.json when present,
+// falls back to VITE_FIREBASE_* env vars, or runs cleanly in Local Open-Source Mode without Firebase.
+const localConfigModules = import.meta.glob<{ default?: FirebaseAppletConfig }>(
+  '../../firebase-applet-config.json',
+  { eager: true }
+);
+
+function resolveFirebaseConfig(): FirebaseAppletConfig | null {
+  const fromFile = Object.values(localConfigModules)[0]?.default;
+  if (fromFile?.apiKey && fromFile?.projectId) {
+    return fromFile;
+  }
+
+  const env = import.meta.env as Record<string, string | undefined>;
+  if (env.VITE_FIREBASE_API_KEY && env.VITE_FIREBASE_PROJECT_ID) {
+    return {
+      apiKey: env.VITE_FIREBASE_API_KEY,
+      authDomain: env.VITE_FIREBASE_AUTH_DOMAIN,
+      projectId: env.VITE_FIREBASE_PROJECT_ID,
+      storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET,
+      messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+      appId: env.VITE_FIREBASE_APP_ID,
+      firestoreDatabaseId: env.VITE_FIREBASE_DATABASE_ID || '(default)',
+    };
+  }
+
+  return null;
+}
+
+const resolvedConfig = resolveFirebaseConfig();
+export const isFirebaseConfigured = Boolean(resolvedConfig);
+
+let appInstance: ReturnType<typeof initializeApp> | null = null;
+let dbInstance: Firestore | null = null;
+let authInstance: Auth | null = null;
+let googleProviderInstance: GoogleAuthProvider | null = null;
+
+if (resolvedConfig) {
+  appInstance = initializeApp(resolvedConfig);
+  dbInstance = resolvedConfig.firestoreDatabaseId
+    ? getFirestore(appInstance, resolvedConfig.firestoreDatabaseId)
+    : getFirestore(appInstance);
+  authInstance = getAuth(appInstance);
+  googleProviderInstance = new GoogleAuthProvider();
+  googleProviderInstance.setCustomParameters({ prompt: 'select_account' });
+}
+
+export const db = dbInstance;
+export const auth = authInstance;
+export const googleProvider = googleProviderInstance;
 
 export enum OperationType {
   CREATE = 'create',
@@ -70,13 +120,13 @@ export function handleFirestoreError(
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified,
+      isAnonymous: auth?.currentUser?.isAnonymous,
+      tenantId: auth?.currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        auth?.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -89,6 +139,7 @@ export function handleFirestoreError(
 }
 
 async function testConnection(): Promise<void> {
+  if (!db) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -100,11 +151,17 @@ async function testConnection(): Promise<void> {
 void testConnection();
 
 export async function signInWithGoogle(): Promise<User> {
+  if (!auth || !googleProvider) {
+    throw new Error(
+      'Optional cloud sign-in is not configured in this local open-source instance. Your workspace is saved locally in your browser.'
+    );
+  }
   const result = await signInWithPopup(auth, googleProvider);
   return result.user;
 }
 
 export async function signOutAccount(): Promise<void> {
+  if (!auth) return;
   await signOut(auth);
 }
 
@@ -133,7 +190,7 @@ export async function ensureUserProfile(
   user: User,
   defaultRegion: AwsRegion
 ): Promise<void> {
-  if (!user.emailVerified) return;
+  if (!db || !user.emailVerified) return;
   const userPath = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   const displayName = (user.displayName || user.email?.split('@')[0] || 'Builder').slice(0, 120);
@@ -184,6 +241,7 @@ export async function loadCloudWorkspace(
   uid: string,
   accountProfile: AccountProfile
 ): Promise<CloudWorkspaceSnapshot | null> {
+  if (!db) return null;
   const workspacePath = `users/${uid}/workspaces/${accountProfile}`;
   try {
     const snap = await getDoc(doc(db, 'users', uid, 'workspaces', accountProfile));
@@ -210,6 +268,7 @@ export async function saveCloudWorkspace(
   uid: string,
   studio: CanvasStudioState
 ): Promise<void> {
+  if (!db) return;
   const workspacePath = `users/${uid}/workspaces/${studio.accountProfile}`;
   const ref = doc(db, 'users', uid, 'workspaces', studio.accountProfile);
 
@@ -258,6 +317,7 @@ export async function saveCloudWorkspace(
 export async function loadCloudAwsConnections(
   uid: string
 ): Promise<CloudAwsConnectionRecord[]> {
+  if (!db) return [];
   const path = `users/${uid}/awsConnections`;
   try {
     const q = query(
@@ -286,6 +346,7 @@ export async function saveCloudAwsConnection(
   uid: string,
   record: Omit<CloudAwsConnectionRecord, 'ownerId'>
 ): Promise<void> {
+  if (!db) return;
   const roleArn = record.roleArn.trim();
   const externalId = record.externalId.trim();
   const label = record.label.trim().slice(0, 80) || 'AWS Account';

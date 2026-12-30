@@ -1,5 +1,11 @@
 node_modules
 dist
 /data
+.clouddock-data
 .env
+.env.*
+!.env.example
 *.local
+public/assets/aistudio
+.aistudio
+*.log

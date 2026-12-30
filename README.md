@@ -1,83 +1,79 @@
-# ClearCloud
+# MyClearCloud
 
-**Visual AWS & AI Architecture Canvas — Free for Solo Builders, Fair-Code Open Core.**
+**Open-Source Visual AWS & AI Architecture Studio — Zero-Config, Zero Vendor Lock-In, Apache 2.0.**
 
-ClearCloud turns complex AWS infrastructure and AI stacks into an interactive visual canvas. Drag AWS services onto the architectural grid, pull wires between blocks to auto-generate scoped IAM policies and environment variables, watch live test requests animate across hops, audit public exposure with Security X-Ray, and export clean AWS CLI or Terraform HCL with zero vendor lock-in.
-
----
-
-## Included AWS & AI Services
-
-- **Core Stack**: Static Website (`S3 + CloudFront`), Backend API (`App Runner`), Quick Function (`AWS Lambda`), File Storage (`Amazon S3`), SQL Database (`Amazon RDS Postgres`)
-- **AI & Auth Stack**: Bedrock AI (`Amazon Bedrock` — Claude / Llama / Nova with PII Guardrails), RAG Knowledge Base (`Bedrock Knowledge Bases + OpenSearch`), Cognito Auth (`Amazon Cognito` JWT/OAuth), DynamoDB (`Amazon DynamoDB` On-Demand)
-
-## Key Capabilities
-
-- **Visual Auto-Wiring**: Pull any right output handle to another block to generate least-privilege IAM actions and environment variables (`DATABASE_URL`, `BEDROCK_MODEL_ID`, `DYNAMODB_TABLE_NAME`, `S3_BUCKET_NAME`).
-- **Live Test Request Runner**: Animate `GET /checkout`, `POST /upload`, `POST /ask-ai`, and `GET /health` across connected hops with 1-click fixes for sleeping services, missing CORS, or disabled Bedrock Guardrails.
-- **Security X-Ray**: Inspect Public vs. Private IAM exposure across every block and wire, with 1-click Auto-Fix hardening.
-- **Live Server AWS Bridge**: Connect optional AWS credentials server-side for live S3 bucket sync and AWS Cost Explorer spend tracking—or run completely offline in Local Workspace mode.
-- **Dual Studio Themes**: Warm Cream architectural grid (Light Mode) and Pure Obsidian Black & Glowing Orange grid (Dark Mode).
+MyClearCloud turns complex AWS infrastructure and AI stacks into an interactive visual canvas. Drag AWS services onto the grid, connect wires between blocks to auto-generate scoped IAM policies and environment variables, simulate live requests across hops, audit public exposure with Security X-Ray, and export clean **Docker Compose**, **AWS CLI (`.sh`)**, and **Terraform HCL (`main.tf`)** packs—completely free and open source.
 
 ---
 
-## Quick Start (Self-Hosted)
+## Zero-Config Quick Start (10 Seconds)
 
-### Option 1: Docker (Recommended)
+No `.env` file, no Firebase project, and no AWS keys are required to run MyClearCloud locally—every feature is unlocked out of the box.
 
-```bash
-docker build -t clearcloud .
-docker run -p 3000:3000 \
-  -e AWS_REGION=us-east-1 \
-  clearcloud
-```
-
-Open `http://localhost:3000`.
-
-To enable live AWS S3 & Cost Explorer sync or a commercial self-hosted Pro/Team license key:
+### Option 1: Node.js (Fastest)
 
 ```bash
-docker run -p 3000:3000 \
-  -e AWS_REGION=us-east-1 \
-  -e AWS_ACCESS_KEY_ID=your_key \
-  -e AWS_SECRET_ACCESS_KEY=your_secret \
-  -e CLEARCLOUD_LICENSE_KEY=CC1.your_signed_license_key \
-  clearcloud
-```
-
-### Option 2: Local Node.js Development
-
-```bash
-cp .env.example .env
-npm install
+git clone https://github.com/TheVishalKumar369/ClearCloud.git
+cd ClearCloud
+npm install --legacy-peer-deps
 npm run dev
 ```
 
----
+Open **`http://localhost:3000`** in your browser.
 
-## Editions & Fair-Code Business Model
-
-ClearCloud follows a **Fair-Code** model: **free to build and self-host for solo developers**, funded by **Managed Cloud** and **Commercial Self-Hosted License Keys** for teams and power users.
-
-| Tier | Price | Best For | Key Features |
-| :--- | :--- | :--- | :--- |
-| **Solo Free** | **$0 forever** | Solo devs, students & indie builders | All 9 AWS & AI blocks, 1 AWS account, Live Test Requests, Security X-Ray, manual 1-click sleep, unlimited AWS CLI (`.sh`) exports |
-| **Pro Automation** | **$15/mo** *(yearly)* / $19/mo | Freelancers, power users & startups | Scheduled 7d/14d Auto-Sleep cost saver, up to 5 AWS accounts (Dev/Staging/Prod), production Terraform HCL (`main.tf`), daily X-Ray drift alerts |
-| **Team & Agency** | **$39/mo** *(yearly, 5 seats)* | Agencies & scaling engineering teams | Unlimited client AWS accounts, shared workspaces, deploy approvals, Slack/Discord budget cap webhooks, compliance audit log |
-
-### Issuing Self-Hosted Commercial License Keys (For Maintainers)
-
-Set `CLEARCLOUD_LICENSE_SIGNING_SECRET` on your server and generate signed `CC1` license keys locally using the included CLI script:
+### Option 2: Docker
 
 ```bash
-CLEARCLOUD_LICENSE_SIGNING_SECRET="your-long-random-secret" \
-  npx tsx scripts/issue-license.ts --tier pro --email founder@company.com --seats 1 --days 365
+docker build -t myclearcloud .
+docker run -p 3000:3000 myclearcloud
 ```
 
-Buyers paste the generated `CC1...` key into **Pricing → Activate Self-Hosted License Key** or set `CLEARCLOUD_LICENSE_KEY` in their Docker environment.
+Open **`http://localhost:3000`** in your browser.
+
+---
+
+## Key Features (100% Unlocked in Open Source)
+
+- **Visual AWS & AI Architecture Canvas**: Static Website (`S3 + CloudFront`), App Server (`App Runner`), Serverless Function (`AWS Lambda`), File Vault (`Amazon S3`), SQL Database (`Amazon RDS Postgres`), DynamoDB, Cognito Auth, Bedrock AI, and RAG Knowledge Bases.
+- **Auto-Wiring & Least-Privilege IAM**: Connect any two blocks to generate scoped IAM permissions and service environment variables automatically.
+- **Live Request Simulator**: Animate `GET /checkout`, `POST /upload`, `POST /ask-ai`, and `GET /health` across connected hops with 1-click fixes for paused services, missing CORS, or unconfigured guardrails.
+- **Security X-Ray**: Audit public vs. private exposure across every node and wire, with 1-click hardening.
+- **Docker Pack, AWS CLI & Terraform Export**: Export ready-to-run `Dockerfile`, `docker-compose.yml`, deployment shell scripts, and Terraform HCL (`main.tf`) with zero lock-in.
+- **Zero-Password AWS Connection (Optional)**: Connect your real AWS account using an official **AWS Cross-Account IAM Role + External ID** via CloudFormation (temporary 1-hour STS tokens, logged in your AWS CloudTrail, revocable in 1 click).
+- **Dual Studio Themes**: Warm Cream architectural grid (Light Mode) and Obsidian Black & Orange grid (Dark Mode).
+
+---
+
+## Optional Integrations
+
+MyClearCloud works completely locally in your browser without any external accounts. If you want to deploy a hosted multi-user instance, you can optionally configure:
+
+| Integration | How to Enable | Required? |
+| :--- | :--- | :--- |
+| **Local Workspace & Exports** | Works out of the box with zero configuration | Included |
+| **Cloud Sync & Google Sign-In** | Add `firebase-applet-config.json` or set `VITE_FIREBASE_*` in `.env` | Optional |
+| **Live AWS STS Cross-Account Bridge** | Attach an IAM Task Role (or set `AWS_REGION` + `CLEARCLOUD_TRUSTED_AWS_ACCOUNT_ID`) with `sts:AssumeRole` only | Optional |
+
+See [`.env.example`](./.env.example) for all optional server and client variables.
+
+---
+
+## Development & Verification
+
+```bash
+npm run dev      # Start local Express + Vite dev server on http://localhost:3000
+npm run lint     # Run TypeScript type-checking (tsc --noEmit)
+npm run build    # Build production frontend bundle to dist/
+```
+
+---
+
+## Contributing
+
+Contributions, templates, bug fixes, and ideas are welcome! Please read [`CONTRIBUTING.md`](./CONTRIBUTING.md) before opening a pull request.
 
 ---
 
 ## License
 
-ClearCloud is licensed under the **ClearCloud Sustainable Use License (Fair-Code)** — see [`LICENSE.md`](./LICENSE.md) for full terms.
+MyClearCloud is open-source software licensed under the **Apache License 2.0** — see [`LICENSE.md`](./LICENSE.md) for details.
