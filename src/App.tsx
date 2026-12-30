@@ -6,9 +6,6 @@ import {
   Code2,
   Layers,
   ListChecks,
-  Lock,
-  LogIn,
-  LogOut,
   Maximize2,
   Menu,
   Minus,
@@ -23,15 +20,12 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { User, onAuthStateChanged } from 'firebase/auth';
 import { AwsConnectModal } from './components/AwsConnectModal';
 import { CanvasBoard } from './components/CanvasBoard';
 import { CanvasInspector } from './components/CanvasInspector';
 import { ClearCloudLogo } from './components/ClearCloudLogo';
 import { GuidedBlockModal } from './components/GuidedBlockModal';
 import { GuidedModeWorkspace, GuidedStepId } from './components/GuidedModeWorkspace';
-import { LegalModal, LegalTab } from './components/LegalModal';
-import { PricingModal } from './components/PricingModal';
 import { RequestTraceBar } from './components/RequestTraceBar';
 import {
   SecurityConfirmModal,
@@ -59,42 +53,28 @@ import {
   slugify,
 } from './data/canvasTemplates';
 import {
-  BillingStatus,
   ServerAwsStatus,
   ServerCostSummary,
-  ServerLicenseStatus,
-  activateServerLicenseKey,
-  createBillingCheckout,
   createServerPresignedUrl,
   createServerS3Bucket,
   deleteServerS3Object,
   deployAppBoxToServer,
-  fetchBillingStatus,
   fetchServerCosts,
   fetchServerS3Buckets,
   fetchServerStatus,
   readFileAsBase64,
-  restoreBillingPurchase,
   setActiveAwsRoleContext,
   toggleAppBoxPowerOnServer,
   updateServerBudget,
   updateServerRegion,
   uploadServerS3File,
-  verifyBillingCheckoutSession,
 } from './lib/awsApi';
 import { getEffectiveDockerConfig } from './data/dockerGenerator';
 import {
   CloudAwsConnectionRecord,
-  auth,
-  ensureUserProfile,
-  isFirebaseConfigured,
-  loadCloudAwsConnections,
-  loadCloudWorkspace,
-  saveCloudAwsConnection,
-  saveCloudWorkspace,
-  signInWithGoogle,
-  signOutAccount,
-} from './lib/firebase';
+  loadLocalAwsConnections,
+  saveLocalAwsConnection,
+} from './lib/localStorageStore';
 import {
   AccountProfile,
   AutoSleepPolicy,
@@ -103,7 +83,6 @@ import {
   CanvasBlock,
   CanvasStudioState,
   CanvasWire,
-  PlanTier,
   RequestScenario,
   RequestTraceHop,
 } from './types/canvas';
@@ -126,25 +105,6 @@ function timeNow(): string {
     hour12: false,
   });
 }
-
-const FREE_LICENSE_FALLBACK: ServerLicenseStatus = {
-  planTier: 'team',
-  edition: 'Open Source Edition · Apache 2.0',
-  licenseType: 'open-source-apache-2.0',
-  source: 'none',
-  provider: 'none',
-  licensee: null,
-  seats: 99,
-  expiresAt: null,
-  keyPreview: null,
-  envConfigured: false,
-  features: {
-    autoSleep: true,
-    multiAccount: true,
-    terraformExport: true,
-    teamApprovals: true,
-  },
-};
 
 function storageKeyForAccount(profile: AccountProfile, ownerUid?: string | null): string {
   const scope = ownerUid ? `u_${ownerUid}` : 'guest';
@@ -201,8 +161,7 @@ function loadStudioState(
       return {
         ...upgraded,
         monthlyBudgetCap: parsed.monthlyBudgetCap ?? upgraded.monthlyBudgetCap,
-        // Never trust client localStorage for paid plan tier — server entitlement is authoritative
-        planTier: 'free',
+        planTier: 'team',
         accountProfile: parsed.accountProfile ?? profile,
         autoSleepPolicy: 'off',
       };
@@ -211,8 +170,7 @@ function loadStudioState(
     return {
       region: parsed.region ?? 'us-east-1',
       monthlyBudgetCap: parsed.monthlyBudgetCap ?? 30,
-      // Hydrate plan tier from server entitlement; defaults to Open Source Edition when unlocked
-      planTier: FREE_LICENSE_FALLBACK.planTier,
+      planTier: 'team',
       accountProfile: parsed.accountProfile ?? profile,
       autoSleepPolicy: parsed.autoSleepPolicy ?? 'off',
       blocks: cleaned.blocks,
@@ -264,32 +222,6 @@ export default function App() {
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
   const [cliDrawerOpen, setCliDrawerOpen] = useState(false);
   const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
-  const [pricingModalOpen, setPricingModalOpen] = useState(false);
-  const [legalModalOpen, setLegalModalOpen] = useState(() => {
-    try {
-      const path = window.location.pathname.toLowerCase();
-      const hash = window.location.hash.toLowerCase();
-      return (
-        path === '/privacy' ||
-        path === '/terms' ||
-        hash === '#privacy' ||
-        hash === '#terms'
-      );
-    } catch {
-      return false;
-    }
-  });
-  const [legalTab, setLegalTab] = useState<LegalTab>(() => {
-    try {
-      const path = window.location.pathname.toLowerCase();
-      const hash = window.location.hash.toLowerCase();
-      return path === '/terms' || hash === '#terms' ? 'terms' : 'privacy';
-    } catch {
-      return 'privacy';
-    }
-  });
-  const [legalOpenedFromAws, setLegalOpenedFromAws] = useState(false);
-  const [awsLegalAccepted, setAwsLegalAccepted] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [addModalKind, setAddModalKind] = useState<BlockKind | undefined>(undefined);
   const [pendingDropPos, setPendingDropPos] = useState<{ x: number; y: number } | null>(null);
@@ -316,21 +248,12 @@ export default function App() {
   const [errorTraceBlockIds, setErrorTraceBlockIds] = useState<string[]>([]);
   const [activeTraceWireIds, setActiveTraceWireIds] = useState<string[]>([]);
   const traceTimersRef = useRef<number[]>([]);
-  const [licenseStatus, setLicenseStatus] = useState<ServerLicenseStatus | null>(null);
-  const [billingStatus, setBillingStatus] = useState<BillingStatus | null>(null);
 
-  // Firebase Auth + Firestore Cloud Workspace & IAM Role Persistence
-  const [authReady, setAuthReady] = useState(false);
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [authBusy, setAuthBusy] = useState(false);
-  const [cloudSyncState, setCloudSyncState] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
-  const [cloudConnections, setCloudConnections] = useState<CloudAwsConnectionRecord[]>([]);
+  // Local Open-Source AWS Role Connections Persistence (100% browser-local, zero Firebase)
+  const [cloudConnections, setCloudConnections] = useState<CloudAwsConnectionRecord[]>(() =>
+    loadLocalAwsConnections()
+  );
   const [awsConnectOpen, setAwsConnectOpen] = useState(false);
-  const skipNextCloudSaveRef = useRef(false);
-  const lastSavedSignatureRef = useRef<string>('');
-  const activeOwnerKeyRef = useRef<string>('guest');
-  const hydratedOwnerKeyRef = useRef<string | null>(null);
-  const authLoadSeqRef = useRef(0);
 
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
@@ -459,7 +382,6 @@ export default function App() {
       const modalBlocking =
         addModalOpen ||
         templatesModalOpen ||
-        pricingModalOpen ||
         awsConnectOpen ||
         Boolean(securityConfirm);
       if (workspaceMode !== 'visual' || modalBlocking) return;
@@ -485,298 +407,13 @@ export default function App() {
     workspaceMode,
     addModalOpen,
     templatesModalOpen,
-    pricingModalOpen,
     awsConnectOpen,
     securityConfirm,
   ]);
 
-  // Legacy mount-only billing fetch removed: billing, license, and workspace state now
-  // strictly hydrate per verified Firebase account inside onAuthStateChanged so switching
-  // accounts can never leak a previous user's email, plan tier, or workspace data.
-
-  // Verify Dodo Payments checkout redirect once Firebase Auth session is restored
+  // Keep AWS STS Role context in sync with the active workspace profile
   useEffect(() => {
-    if (!authReady || typeof window === 'undefined') return;
-    let active = true;
-
-    const verifyDodoReturn = async () => {
-      const params = new URLSearchParams(window.location.search);
-      const billingParam = params.get('billing');
-      const paymentId = params.get('payment_id') || undefined;
-      const subscriptionId = params.get('subscription_id') || undefined;
-      let sessionId = params.get('session_id') || undefined;
-      try {
-        if (!sessionId) {
-          sessionId = sessionStorage.getItem('clearcloud_pending_checkout_session') || undefined;
-        }
-      } catch {
-        // Ignore storage restrictions
-      }
-
-      const isDodoReturn =
-        billingParam === 'success' ||
-        billingParam === 'dodo_return' ||
-        Boolean(paymentId) ||
-        Boolean(subscriptionId);
-
-      if (billingParam === 'cancelled') {
-        setPricingModalOpen(true);
-        setToast('Checkout cancelled — no charge was made.');
-        params.delete('billing');
-        params.delete('provider');
-        const cleanSearch = params.toString();
-        window.history.replaceState(
-          {},
-          '',
-          `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`
-        );
-        return;
-      }
-
-      if (isDodoReturn) {
-        setPricingModalOpen(true);
-        if (!firebaseUser || !firebaseUser.emailVerified) {
-          setToast('Sign in to your account to complete payment verification.');
-          return;
-        }
-        if (paymentId || subscriptionId || sessionId) {
-          const verified = await verifyBillingCheckoutSession({
-            sessionId,
-            paymentId,
-            subscriptionId,
-          });
-          if (!active) return;
-          if (verified.ok && verified.license) {
-            setLicenseStatus(verified.license);
-            setStudio((prev) => ({ ...prev, planTier: verified.license!.planTier }));
-            try {
-              sessionStorage.removeItem('clearcloud_pending_checkout_session');
-            } catch {
-              // Ignore storage restrictions
-            }
-            const refreshed = await fetchBillingStatus();
-            if (active && refreshed) setBillingStatus(refreshed);
-            setToast(`Payment verified — ${verified.license.edition} is now active!`);
-          } else {
-            setToast(
-              verified.error ||
-                'Payment received — open Restore Purchase in Pricing if your plan does not unlock right away.'
-            );
-          }
-        }
-        for (const key of [
-          'billing',
-          'provider',
-          'session_id',
-          'payment_id',
-          'subscription_id',
-          'status',
-          'email',
-          'tier',
-        ]) {
-          params.delete(key);
-        }
-        const cleanSearch = params.toString();
-        window.history.replaceState(
-          {},
-          '',
-          `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`
-        );
-      } else if (sessionId && firebaseUser?.emailVerified && studio.planTier === 'free') {
-        const verified = await verifyBillingCheckoutSession({ sessionId });
-        if (active && verified.ok && verified.license) {
-          setLicenseStatus(verified.license);
-          setStudio((prev) => ({ ...prev, planTier: verified.license!.planTier }));
-          try {
-            sessionStorage.removeItem('clearcloud_pending_checkout_session');
-          } catch {
-            // Ignore storage restrictions
-          }
-          const refreshed = await fetchBillingStatus();
-          if (active && refreshed) setBillingStatus(refreshed);
-          setToast(`Payment verified — ${verified.license.edition} is now active!`);
-        }
-      }
-    };
-
-    void verifyDodoReturn();
-    return () => {
-      active = false;
-    };
-  }, [authReady, firebaseUser, studio.planTier]);
-
-  // Subscribe to Firebase Auth when configured; otherwise run cleanly in Zero-Config Local Open-Source Mode
-  useEffect(() => {
-    if (!auth) {
-      let active = true;
-      const guestStudio = loadStudioState('dev-sandbox', null);
-      activeOwnerKeyRef.current = 'guest';
-      hydratedOwnerKeyRef.current = 'guest';
-      skipNextCloudSaveRef.current = true;
-      setStudio(guestStudio);
-      setFirebaseUser(null);
-      setAuthReady(true);
-      setCloudSyncState('idle');
-
-      void fetchBillingStatus().then((billing) => {
-        if (!active) return;
-        const resolved = billing?.license ?? FREE_LICENSE_FALLBACK;
-        if (billing) setBillingStatus(billing);
-        setLicenseStatus(resolved);
-        setStudio((prev) => ({ ...prev, planTier: resolved.planTier }));
-      });
-      return () => {
-        active = false;
-      };
-    }
-
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      const seq = ++authLoadSeqRef.current;
-      const verifiedUser = user && user.emailVerified ? user : null;
-      const nextOwnerKey = verifiedUser ? verifiedUser.uid : 'guest';
-      const ownerChanged = nextOwnerKey !== activeOwnerKeyRef.current;
-
-      // Immediately clear previous account's sensitive & billing state before any async call
-      hydratedOwnerKeyRef.current = null;
-      activeOwnerKeyRef.current = nextOwnerKey;
-      setFirebaseUser(user);
-      setAuthReady(true);
-
-      if (ownerChanged) {
-        setLicenseStatus(FREE_LICENSE_FALLBACK);
-        setBillingStatus((prev) =>
-          prev ? { ...prev, license: FREE_LICENSE_FALLBACK } : null
-        );
-        setCloudConnections([]);
-        setActiveAwsRoleContext(null);
-        setServerStatus(null);
-        setServerCosts(null);
-        setAwsLegalAccepted(false);
-        setSelectedBlockId(null);
-        setSelectedWireId(null);
-        setPastHistory([]);
-        setFutureHistory([]);
-        setTraceHops([]);
-        setActiveTraceBlockIds([]);
-        setErrorTraceBlockIds([]);
-        setActiveTraceWireIds([]);
-        skipNextCloudSaveRef.current = true;
-        lastSavedSignatureRef.current = '';
-        try {
-          sessionStorage.removeItem('clearcloud_pending_checkout_session');
-        } catch {
-          // Ignore storage restrictions
-        }
-      }
-
-      if (!verifiedUser) {
-        const guestStudio = loadStudioState('dev-sandbox', null);
-        skipNextCloudSaveRef.current = true;
-        lastSavedSignatureRef.current = '';
-        setStudio(guestStudio);
-        hydratedOwnerKeyRef.current = 'guest';
-        setCloudConnections([]);
-        setActiveAwsRoleContext(null);
-        setCloudSyncState('idle');
-
-        const billing = await fetchBillingStatus();
-        if (authLoadSeqRef.current !== seq) return;
-        const resolved = billing?.license ?? FREE_LICENSE_FALLBACK;
-        if (billing) {
-          setBillingStatus(billing);
-        }
-        setLicenseStatus(resolved);
-        setStudio((prev) => ({ ...prev, planTier: resolved.planTier }));
-        return;
-      }
-
-      // Immediately replace workspace in memory with this user's isolated baseline so the
-      // prior account's blocks, secrets, or plan can never flash or auto-save into this account
-      const userBaseline = loadStudioState('dev-sandbox', verifiedUser.uid);
-      skipNextCloudSaveRef.current = true;
-      setStudio(userBaseline);
-
-      try {
-        setCloudSyncState('syncing');
-        const [, billing, cloudSnap, connections] = await Promise.all([
-          ensureUserProfile(verifiedUser, userBaseline.region),
-          fetchBillingStatus(),
-          loadCloudWorkspace(verifiedUser.uid, 'dev-sandbox'),
-          loadCloudAwsConnections(verifiedUser.uid),
-        ]);
-        if (authLoadSeqRef.current !== seq) return;
-
-        const verifiedLicense = billing?.license ?? FREE_LICENSE_FALLBACK;
-        const verifiedTier: PlanTier = verifiedLicense.planTier;
-        if (billing) {
-          setBillingStatus(billing);
-        }
-        setLicenseStatus(verifiedLicense);
-        setCloudConnections(connections);
-
-        if (cloudSnap) {
-          const cleaned = stripPhantomSyncedBlocks(cloudSnap.blocks, cloudSnap.wires);
-          const nextAutoSleep: AutoSleepPolicy =
-            verifiedTier === 'free' ? 'off' : cloudSnap.autoSleepPolicy;
-          if (cleaned.removedCount === 0) {
-            skipNextCloudSaveRef.current = true;
-            lastSavedSignatureRef.current = JSON.stringify({
-              accountProfile: cloudSnap.accountProfile,
-              region: cloudSnap.region,
-              monthlyBudgetCap: cloudSnap.monthlyBudgetCap,
-              autoSleepPolicy: nextAutoSleep,
-              blocks: cleaned.blocks,
-              wires: cleaned.wires,
-            });
-          }
-          setStudio((prev) => ({
-            ...prev,
-            accountProfile: 'dev-sandbox',
-            planTier: verifiedTier,
-            region: cloudSnap.region,
-            monthlyBudgetCap: cloudSnap.monthlyBudgetCap,
-            autoSleepPolicy: nextAutoSleep,
-            blocks: cleaned.blocks,
-            wires: cleaned.wires,
-          }));
-          fitBlocksToViewport(cleaned.blocks);
-        } else {
-          skipNextCloudSaveRef.current = true;
-          lastSavedSignatureRef.current = JSON.stringify({
-            accountProfile: 'dev-sandbox',
-            region: userBaseline.region,
-            monthlyBudgetCap: userBaseline.monthlyBudgetCap,
-            autoSleepPolicy: 'off',
-            blocks: userBaseline.blocks,
-            wires: userBaseline.wires,
-          });
-          setStudio({
-            ...userBaseline,
-            accountProfile: 'dev-sandbox',
-            planTier: verifiedTier,
-            autoSleepPolicy: 'off',
-          });
-          fitBlocksToViewport(userBaseline.blocks);
-        }
-
-        hydratedOwnerKeyRef.current = verifiedUser.uid;
-        setCloudSyncState('synced');
-      } catch {
-        if (authLoadSeqRef.current !== seq) return;
-        hydratedOwnerKeyRef.current = verifiedUser.uid;
-        setCloudSyncState('error');
-      }
-    });
-    return () => unsubscribe();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Keep per-user AWS STS Role context strictly in sync with the active profile & signed-in user
-  useEffect(() => {
-    const activeConn =
-      firebaseUser && firebaseUser.emailVerified
-        ? cloudConnections.find((c) => c.accountProfile === studio.accountProfile)
-        : undefined;
+    const activeConn = cloudConnections.find((c) => c.accountProfile === studio.accountProfile);
 
     if (activeConn && activeConn.roleArn && activeConn.externalId) {
       setActiveAwsRoleContext({
@@ -797,44 +434,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [firebaseUser, cloudConnections, studio.accountProfile, studio.region]);
-
-  // Debounced Firestore cloud workspace save (never writes on individual drag frames or mid-account-switch)
-  useEffect(() => {
-    if (!authReady || !firebaseUser || !firebaseUser.emailVerified) return;
-    if (hydratedOwnerKeyRef.current !== firebaseUser.uid) return;
-
-    const signature = JSON.stringify({
-      accountProfile: studio.accountProfile,
-      region: studio.region,
-      monthlyBudgetCap: studio.monthlyBudgetCap,
-      autoSleepPolicy: studio.autoSleepPolicy,
-      blocks: studio.blocks,
-      wires: studio.wires,
-    });
-
-    if (skipNextCloudSaveRef.current) {
-      skipNextCloudSaveRef.current = false;
-      lastSavedSignatureRef.current = signature;
-      return;
-    }
-    if (signature === lastSavedSignatureRef.current) return;
-
-    const targetUid = firebaseUser.uid;
-    const timer = window.setTimeout(async () => {
-      if (hydratedOwnerKeyRef.current !== targetUid) return;
-      try {
-        setCloudSyncState('syncing');
-        await saveCloudWorkspace(targetUid, studio);
-        lastSavedSignatureRef.current = signature;
-        setCloudSyncState('synced');
-      } catch {
-        setCloudSyncState('error');
-      }
-    }, 1800);
-
-    return () => window.clearTimeout(timer);
-  }, [authReady, firebaseUser, studio]);
+  }, [cloudConnections, studio.accountProfile, studio.region]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -856,18 +456,12 @@ export default function App() {
   }, [workspaceMode]);
 
   useEffect(() => {
-    const ownerUid = firebaseUser && firebaseUser.emailVerified ? firebaseUser.uid : null;
-    const ownerKey = ownerUid ?? 'guest';
-    if (hydratedOwnerKeyRef.current !== ownerKey) return;
     try {
-      localStorage.setItem(
-        storageKeyForAccount(studio.accountProfile, ownerUid),
-        JSON.stringify(studio)
-      );
+      localStorage.setItem(storageKeyForAccount(studio.accountProfile, null), JSON.stringify(studio));
     } catch {
       // Ignore storage errors
     }
-  }, [studio, firebaseUser]);
+  }, [studio]);
 
   useEffect(() => {
     if (!toast) return;
@@ -957,8 +551,6 @@ export default function App() {
     studio.blocks.find((b) => b.id === selectedBlockId) ?? null;
   const selectedWire =
     studio.wires.find((w) => w.id === selectedWireId) ?? null;
-
-  const isProOrTeam = studio.planTier === 'pro' || studio.planTier === 'team';
 
   const openInspectorBlock = (id: string | null) => {
     setSelectedBlockId(id);
@@ -1857,14 +1449,8 @@ export default function App() {
     );
   };
 
-  // Pro Automation: Scheduled Auto-Sleep Policy
+  // Scheduled Auto-Sleep Policy
   const handleAutoSleepPolicyChange = (policy: AutoSleepPolicy) => {
-    if (!isProOrTeam && policy !== 'off') {
-      setPricingModalOpen(true);
-      setToast('Scheduled Auto-Sleep is included in Pro Automation');
-      return;
-    }
-
     const threshold = policy === '7d' ? 7 : policy === '14d' ? 14 : 9999;
     let sleptCount = 0;
     let savedUsd = 0;
@@ -1910,35 +1496,15 @@ export default function App() {
     }
   };
 
-  // Pro Automation: Multi-Account Environment Switcher (Prod requires manual confirmation)
+  // Multi-Account Environment Switcher (Prod requires manual confirmation)
   const performSwitchAccountProfile = async (nextProfile: AccountProfile) => {
     const meta = ACCOUNT_PROFILES.find((a) => a.id === nextProfile);
-    const ownerUid = firebaseUser && firebaseUser.emailVerified ? firebaseUser.uid : null;
-    const loaded = loadStudioState(nextProfile, ownerUid);
-    let nextState: CanvasStudioState = {
+    const loaded = loadStudioState(nextProfile, null);
+    const nextState: CanvasStudioState = {
       ...loaded,
       planTier: studio.planTier,
       accountProfile: nextProfile,
     };
-
-    if (firebaseUser && firebaseUser.emailVerified) {
-      try {
-        const cloudSnap = await loadCloudWorkspace(firebaseUser.uid, nextProfile);
-        if (cloudSnap) {
-          skipNextCloudSaveRef.current = true;
-          nextState = {
-            ...nextState,
-            region: cloudSnap.region,
-            monthlyBudgetCap: cloudSnap.monthlyBudgetCap,
-            autoSleepPolicy: cloudSnap.autoSleepPolicy,
-            blocks: cloudSnap.blocks,
-            wires: cloudSnap.wires,
-          };
-        }
-      } catch {
-        // Fallback to local profile state if offline
-      }
-    }
 
     setStudio(nextState);
     setPastHistory([]);
@@ -1951,13 +1517,6 @@ export default function App() {
 
   const handleSwitchAccountProfile = async (nextProfile: AccountProfile) => {
     if (nextProfile === studio.accountProfile) return;
-    const meta = ACCOUNT_PROFILES.find((a) => a.id === nextProfile);
-    if (meta?.requiresPro && !isProOrTeam) {
-      setPricingModalOpen(true);
-      setBudgetPopoverOpen(false);
-      setToast('Multi-Account switching is included in Pro Automation');
-      return;
-    }
     if (nextProfile === 'prod-aws') {
       setBudgetPopoverOpen(false);
       setSecurityConfirm({
@@ -1980,103 +1539,6 @@ export default function App() {
     await performSwitchAccountProfile(nextProfile);
   };
 
-  const handleActivateLicenseKey = async (key: string) => {
-    const res = await activateServerLicenseKey(key);
-    if (res.status) {
-      setLicenseStatus(res.status);
-    }
-    if (res.ok && res.status) {
-      setStudio((prev) => ({ ...prev, planTier: res.status!.planTier }));
-      const refreshed = await fetchBillingStatus();
-      if (refreshed) setBillingStatus(refreshed);
-      setToast(`Activated ${res.status.edition}`);
-    }
-    return { ok: res.ok, error: res.error };
-  };
-
-  const handleStartCheckout = async (
-    tier: 'pro' | 'team',
-    billingCycle: 'monthly' | 'yearly'
-  ) => {
-    if (!firebaseUser || !firebaseUser.emailVerified || !firebaseUser.email) {
-      return { ok: false, error: 'Please sign in to your account before purchasing a plan.' };
-    }
-    return createBillingCheckout({
-      tier,
-      billingCycle,
-      customerEmail: firebaseUser.email,
-      customerName: firebaseUser.displayName || undefined,
-    });
-  };
-
-  const handleVerifyCheckoutSession = async (sessionId: string) => {
-    const res = await verifyBillingCheckoutSession({ sessionId });
-    if (res.ok && res.license) {
-      setLicenseStatus(res.license);
-      setStudio((prev) => ({ ...prev, planTier: res.license!.planTier }));
-      try {
-        sessionStorage.removeItem('clearcloud_pending_checkout_session');
-      } catch {
-        // Ignore storage restrictions
-      }
-      const refreshed = await fetchBillingStatus();
-      if (refreshed) setBillingStatus(refreshed);
-      setToast(`Payment verified — ${res.license.edition} is now active!`);
-    }
-    return { ok: res.ok, pending: res.pending, error: res.error };
-  };
-
-  const handleRestorePurchase = async () => {
-    if (!firebaseUser || !firebaseUser.emailVerified) {
-      return { ok: false, error: 'Please sign in to your account first.' };
-    }
-    const res = await restoreBillingPurchase();
-    if (res.ok && res.license) {
-      setLicenseStatus(res.license);
-      setStudio((prev) => ({ ...prev, planTier: res.license!.planTier }));
-      const refreshed = await fetchBillingStatus();
-      if (refreshed) setBillingStatus(refreshed);
-      setToast(`Subscription verified — ${res.license.edition} is now active!`);
-    }
-    return { ok: res.ok, error: res.error };
-  };
-
-  const handleGoogleSignIn = async () => {
-    if (!isFirebaseConfigured) {
-      setToast('Running in Local Open-Source Mode — workspace saves automatically in your browser');
-      return;
-    }
-    setAuthBusy(true);
-    try {
-      const user = await signInWithGoogle();
-      setToast(`Signed in as ${user.email || user.displayName || 'Builder'} — cloud sync active`);
-    } catch {
-      setToast('Google sign-in was cancelled or blocked by popup settings');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleSignOut = async () => {
-    setAuthBusy(true);
-    try {
-      setActiveAwsRoleContext(null);
-      setLicenseStatus(FREE_LICENSE_FALLBACK);
-      setBillingStatus((prev) =>
-        prev ? { ...prev, license: FREE_LICENSE_FALLBACK } : null
-      );
-      try {
-        sessionStorage.removeItem('clearcloud_pending_checkout_session');
-      } catch {
-        // Ignore storage restrictions
-      }
-      await signOutAccount();
-      setToast('Signed out — session and account data cleared');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
   const handleSaveAwsConnection = async (payload: {
     accountProfile: AccountProfile;
     label: string;
@@ -2084,27 +1546,17 @@ export default function App() {
     externalId: string;
     region: AwsRegion;
   }) => {
-    if (firebaseUser && firebaseUser.emailVerified) {
-      await ensureUserProfile(firebaseUser, payload.region);
-      await saveCloudAwsConnection(firebaseUser.uid, payload);
-      const refreshed = await loadCloudAwsConnections(firebaseUser.uid);
-      setActiveAwsRoleContext({
-        roleArn: payload.roleArn,
-        externalId: payload.externalId,
-        region: payload.region,
-      });
-      setCloudConnections(refreshed);
-      const [st, costs] = await Promise.all([fetchServerStatus(), fetchServerCosts()]);
-      if (st) setServerStatus(st);
-      if (costs) setServerCosts(costs);
-      setToast(`Saved scoped IAM Role for ${payload.label}`);
-    } else {
-      setCloudConnections((prev) => [
-        ...prev.filter((c) => c.accountProfile !== payload.accountProfile),
-        { ...payload, ownerId: 'local' },
-      ]);
-      setToast(`Verified IAM Role for ${payload.label} (sign in to sync across devices)`);
-    }
+    const updated = saveLocalAwsConnection(payload);
+    setActiveAwsRoleContext({
+      roleArn: payload.roleArn,
+      externalId: payload.externalId,
+      region: payload.region,
+    });
+    setCloudConnections(updated);
+    const [st, costs] = await Promise.all([fetchServerStatus(), fetchServerCosts()]);
+    if (st) setServerStatus(st);
+    if (costs) setServerCosts(costs);
+    setToast(`Saved scoped IAM Role for ${payload.label} locally`);
   };
 
   // Playable Live Test Request Runner (including POST /ask-ai)
@@ -2388,7 +1840,6 @@ export default function App() {
     setSelectedWireId(null);
     setCliDrawerOpen(false);
     setTemplatesModalOpen(false);
-    setPricingModalOpen(false);
     setAddModalOpen(false);
     setAwsConnectOpen(false);
     setBudgetPopoverOpen(false);
@@ -2409,7 +1860,6 @@ export default function App() {
   const toggleHealthCheck = () => {
     setMobileMenuOpen(false);
     setTemplatesModalOpen(false);
-    setPricingModalOpen(false);
     setAddModalOpen(false);
     setAwsConnectOpen(false);
     if (workspaceMode === 'guided') {
@@ -2439,7 +1889,6 @@ export default function App() {
 
   const openTemplatesModal = () => {
     setMobileMenuOpen(false);
-    setPricingModalOpen(false);
     setAddModalOpen(false);
     setAwsConnectOpen(false);
     setCliDrawerOpen(false);
@@ -2447,20 +1896,9 @@ export default function App() {
     setTemplatesModalOpen((prev) => !prev);
   };
 
-  const openPricingModal = () => {
-    setMobileMenuOpen(false);
-    setTemplatesModalOpen(false);
-    setAddModalOpen(false);
-    setAwsConnectOpen(false);
-    setCliDrawerOpen(false);
-    setBudgetPopoverOpen(false);
-    setPricingModalOpen((prev) => !prev);
-  };
-
   const toggleCliDrawer = () => {
     setMobileMenuOpen(false);
     setTemplatesModalOpen(false);
-    setPricingModalOpen(false);
     setAddModalOpen(false);
     setAwsConnectOpen(false);
     setSelectedBlockId(null);
@@ -2523,18 +1961,6 @@ export default function App() {
 
           <button
             type="button"
-            onClick={openPricingModal}
-            className={`transition-colors hover:text-stone-950 whitespace-nowrap shrink-0 dark:hover:text-orange-300 ${
-              pricingModalOpen
-                ? 'text-orange-700 underline decoration-orange-500 underline-offset-4 dark:text-orange-400'
-                : ''
-            }`}
-          >
-            Pricing
-          </button>
-
-          <button
-            type="button"
             onClick={toggleCliDrawer}
             className={`transition-colors hover:text-stone-950 whitespace-nowrap shrink-0 dark:hover:text-orange-300 ${
               cliDrawerOpen
@@ -2563,7 +1989,6 @@ export default function App() {
             onClick={() => {
               setMobileMenuOpen(false);
               setTemplatesModalOpen(false);
-              setPricingModalOpen(false);
               setAwsConnectOpen(false);
               handleRequestAddBlockAt();
             }}
@@ -2629,22 +2054,6 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={openPricingModal}
-              className="flex h-11 items-center justify-between rounded-lg px-3 text-left text-sm font-medium text-stone-800 hover:bg-[#f2ece0] dark:text-stone-100 dark:hover:bg-[#1a1613]"
-            >
-              <span>Pricing</span>
-              <span className="text-xs font-medium text-orange-700 dark:text-orange-400">
-                {licenseStatus?.licenseType === 'open-source-apache-2.0'
-                  ? 'Open Source'
-                  : studio.planTier === 'free'
-                    ? 'Solo Free'
-                    : studio.planTier === 'pro'
-                      ? 'Pro'
-                      : 'Team'}
-              </span>
-            </button>
-            <button
-              type="button"
               onClick={toggleCliDrawer}
               className="flex h-11 items-center justify-between rounded-lg px-3 text-left text-sm font-medium text-stone-800 hover:bg-[#f2ece0] dark:text-stone-100 dark:hover:bg-[#1a1613]"
             >
@@ -2668,35 +2077,6 @@ export default function App() {
           </div>
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#e6decb] pt-3 dark:border-[#24201c]">
-            {firebaseUser ? (
-              <div className="flex w-full items-center justify-between gap-2 rounded-lg border border-[#e6decb] bg-[#f5efe3] px-3 py-2 text-xs dark:border-[#24201c] dark:bg-[#141210]">
-                <span className="truncate font-medium text-stone-800 dark:text-stone-200">
-                  {firebaseUser.email || firebaseUser.displayName}
-                </span>
-                <button
-                  type="button"
-                  disabled={authBusy}
-                  onClick={handleSignOut}
-                  className="inline-flex shrink-0 items-center gap-1 font-medium text-stone-600 hover:text-orange-700 dark:text-stone-300 dark:hover:text-orange-400"
-                >
-                  <LogOut className="h-3.5 w-3.5" />
-                  <span>Sign out</span>
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                disabled={authBusy}
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  void handleGoogleSignIn();
-                }}
-                className="flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-[#dfd5c0] bg-[#f5efe3] px-3 text-xs font-semibold text-stone-900 hover:border-orange-500/50 dark:border-[#2c251e] dark:bg-[#141210] dark:text-stone-100"
-              >
-                <LogIn className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
-                <span>Sign in with Google for Cloud Saves</span>
-              </button>
-            )}
             <select
               aria-label="Mobile AWS region selector"
               value={studio.region}
@@ -2717,33 +2097,6 @@ export default function App() {
               {isDark ? <Sun className="h-4 w-4 text-orange-400" /> : <Moon className="h-4 w-4 text-orange-600" />}
               <span>{isDark ? 'Cream' : 'Obsidian'}</span>
             </button>
-            <div className="flex w-full items-center justify-center gap-3 pt-1 text-[11px] text-stone-500 dark:text-stone-400">
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setLegalOpenedFromAws(false);
-                  setLegalTab('privacy');
-                  setLegalModalOpen(true);
-                }}
-                className="underline-offset-2 hover:text-stone-900 hover:underline dark:hover:text-orange-300"
-              >
-                Privacy Policy
-              </button>
-              <span>·</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setLegalOpenedFromAws(false);
-                  setLegalTab('terms');
-                  setLegalModalOpen(true);
-                }}
-                className="underline-offset-2 hover:text-stone-900 hover:underline dark:hover:text-orange-300"
-              >
-                Terms of Service
-              </button>
-            </div>
           </div>
         </div>
       )}
@@ -2790,36 +2143,19 @@ export default function App() {
             onRegionChange={handleRegionChange}
             onBudgetChange={handleBudgetChange}
             onAutoSleepPolicyChange={handleAutoSleepPolicyChange}
-            firebaseUser={firebaseUser}
-            authBusy={authBusy}
-            cloudSyncState={cloudSyncState}
-            onGoogleSignIn={() => void handleGoogleSignIn()}
-            onSignOut={() => void handleSignOut()}
             onSwitchAccountProfile={(profile) => void handleSwitchAccountProfile(profile)}
             serverStatus={serverStatus}
             serverCosts={serverCosts}
             cloudConnections={cloudConnections}
             syncingAws={syncingAws}
             onSyncAws={() => void handleSyncAwsFromServer()}
-            onOpenAwsConnect={() => {
-              setAwsLegalAccepted(false);
-              setAwsConnectOpen(true);
-            }}
+            onOpenAwsConnect={() => setAwsConnectOpen(true)}
             onOpenCliDrawer={toggleCliDrawer}
-            onOpenPricingDrawer={() => {
-              setTemplatesModalOpen(false);
-              setPricingModalOpen(true);
-            }}
             onRequestSecurityConfirm={setSecurityConfirm}
             showTechDetails={showTechDetails}
             onToggleTechDetails={handleToggleTechDetails}
             onDeployAppBox={handleDeployAppBox}
             deployingBlockId={deployingBlockId}
-            onOpenLegal={(tab) => {
-              setLegalOpenedFromAws(false);
-              setLegalTab(tab);
-              setLegalModalOpen(true);
-            }}
             rightOffsetClass={rightPanelOffsetClass}
           />
         ) : (
@@ -3047,72 +2383,25 @@ export default function App() {
                   >
                     {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
                   </button>
-
-                  <div className="mx-0.5 hidden h-4 w-px bg-[#e6decb] md:block dark:bg-[#24201c]" />
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLegalOpenedFromAws(false);
-                      setLegalTab('privacy');
-                      setLegalModalOpen(true);
-                    }}
-                    className="hidden h-8 items-center rounded-xl px-2 text-[11px] font-medium text-stone-500 transition-colors hover:bg-[#f2ece0] hover:text-stone-900 md:inline-flex dark:text-stone-400 dark:hover:bg-[#1a1613] dark:hover:text-orange-300"
-                  >
-                    Privacy
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLegalOpenedFromAws(false);
-                      setLegalTab('terms');
-                      setLegalModalOpen(true);
-                    }}
-                    className="hidden h-8 items-center rounded-xl px-2 text-[11px] font-medium text-stone-500 transition-colors hover:bg-[#f2ece0] hover:text-stone-900 md:inline-flex dark:text-stone-400 dark:hover:bg-[#1a1613] dark:hover:text-orange-300"
-                  >
-                    Terms
-                  </button>
                 </div>
 
                 {/* Bottom-Right Quiet Spend & Manual Security Popover */}
                 <div className="pointer-events-auto relative flex shrink-0 flex-col items-end gap-2">
                   {budgetPopoverOpen && (
                     <div className="studio-scroll absolute right-0 bottom-full mb-2.5 max-h-[72dvh] w-[min(20rem,calc(100vw-1.5rem))] overflow-y-auto rounded-2xl border border-[#e6decb] bg-[#fffdf8]/98 p-4 shadow-2xl backdrop-blur-xl dark:border-[#2a221b] dark:bg-[#0d0c0b]/98 dark:shadow-[0_18px_48px_-14px_rgba(249,115,22,0.28)]">
-                      {/* Account Sync */}
-                      <div className="border-b border-[#e6decb] pb-3.5 dark:border-[#24201c]">
-                        {firebaseUser ? (
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="min-w-0">
-                              <p className="truncate text-xs font-semibold text-stone-900 dark:text-stone-100">
-                                {firebaseUser.displayName || firebaseUser.email}
-                              </p>
-                              <p className="text-[11px] text-stone-500 dark:text-stone-400">
-                                {cloudSyncState === 'syncing'
-                                  ? 'Saving to cloud...'
-                                  : 'Cloud backup active'}
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              disabled={authBusy}
-                              onClick={handleSignOut}
-                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-[#dfd5c0] px-2 text-[11px] font-medium text-stone-600 hover:text-stone-950 dark:border-[#2e261f] dark:text-stone-300"
-                            >
-                              <LogOut className="h-3 w-3" />
-                              <span>Sign out</span>
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={authBusy}
-                            onClick={handleGoogleSignIn}
-                            className="flex h-9 w-full items-center justify-center gap-2 rounded-xl border border-[#dfd5c0] bg-[#f5efe3] px-3 text-xs font-semibold text-stone-900 hover:border-orange-500/60 dark:border-[#2e261f] dark:bg-[#171412] dark:text-stone-100"
-                          >
-                            <LogIn className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
-                            <span>{authBusy ? 'Signing in...' : 'Sign in with Google'}</span>
-                          </button>
-                        )}
+                      {/* Open Source Local Mode Badge */}
+                      <div className="flex items-center justify-between gap-2 border-b border-[#e6decb] pb-3 dark:border-[#24201c]">
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-stone-900 dark:text-stone-100">
+                            Open Source Edition
+                          </p>
+                          <p className="text-[11px] text-stone-500 dark:text-stone-400">
+                            100% free · Auto-saved locally
+                          </p>
+                        </div>
+                        <span className="rounded-md bg-emerald-600/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300">
+                          Apache 2.0
+                        </span>
                       </div>
 
                       {/* Monthly Budget Cap (Button Presets + Stepper — Zero Sliders) */}
@@ -3176,7 +2465,6 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             setBudgetPopoverOpen(false);
-                            setAwsLegalAccepted(false);
                             setAwsConnectOpen(true);
                           }}
                           className="flex h-9 w-full items-center justify-center gap-1.5 rounded-xl border border-orange-500/40 bg-orange-500/10 px-2.5 text-xs font-semibold text-orange-800 transition-colors hover:bg-orange-500/20 dark:border-orange-500/45 dark:bg-orange-500/12 dark:text-orange-300 dark:hover:bg-orange-500/22"
@@ -3191,7 +2479,6 @@ export default function App() {
 
                         <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#f2ece0] p-1 dark:bg-[#161311]">
                           {ACCOUNT_PROFILES.map((acct) => {
-                            const locked = acct.requiresPro && !isProOrTeam;
                             const active = studio.accountProfile === acct.id;
                             return (
                               <button
@@ -3204,7 +2491,6 @@ export default function App() {
                                     : 'text-stone-600 hover:text-stone-950 dark:text-stone-400 dark:hover:text-orange-300'
                                 }`}
                               >
-                                {locked && <Lock className="h-2.5 w-2.5 opacity-70" />}
                                 <span>
                                   {acct.id === 'dev-sandbox'
                                     ? 'Practice'
@@ -3263,9 +2549,9 @@ export default function App() {
                                 }
                                 className="h-8 rounded-lg border border-[#dfd5c0] bg-[#f5efe3] px-2 text-xs text-stone-900 dark:border-[#2e261f] dark:bg-[#141210] dark:text-stone-100"
                               >
-                                <option value="off">Manual (Free)</option>
-                                <option value="7d">7d idle (Pro)</option>
-                                <option value="14d">14d idle (Pro)</option>
+                                <option value="off">Manual</option>
+                                <option value="7d">7d idle</option>
+                                <option value="14d">14d idle</option>
                               </select>
                             </div>
 
@@ -3375,13 +2661,7 @@ export default function App() {
           blocks={studio.blocks}
           wires={studio.wires}
           region={studio.region}
-          planTier={studio.planTier}
           showTechDetails={showTechDetails}
-          onOpenPricing={() => {
-            setCliDrawerOpen(false);
-            setTemplatesModalOpen(false);
-            setPricingModalOpen(true);
-          }}
           onClose={() => setCliDrawerOpen(false)}
         />
       </main>
@@ -3391,37 +2671,6 @@ export default function App() {
         isOpen={templatesModalOpen}
         onClose={() => setTemplatesModalOpen(false)}
         onLoadTemplate={handleLoadTemplate}
-      />
-
-      {/* Centered Pop-Out Pricing & Checkout Window */}
-      <PricingModal
-        isOpen={pricingModalOpen}
-        planTier={studio.planTier}
-        autoSleepPolicy={studio.autoSleepPolicy}
-        canvasIdleSavingsUsd={canvasIdleSavingsUsd}
-        licenseStatus={licenseStatus}
-        billingStatus={billingStatus}
-        isSignedIn={Boolean(firebaseUser?.emailVerified)}
-        authBusy={authBusy}
-        userEmail={firebaseUser?.email}
-        onGoogleSignIn={handleGoogleSignIn}
-        onChangeAutoSleepPolicy={handleAutoSleepPolicyChange}
-        onOpenTerraformExport={() => {
-          setPricingModalOpen(false);
-          setSelectedBlockId(null);
-          setSelectedWireId(null);
-          setCliDrawerOpen(true);
-        }}
-        onStartCheckout={handleStartCheckout}
-        onVerifyCheckoutSession={handleVerifyCheckoutSession}
-        onRestorePurchase={handleRestorePurchase}
-        onActivateLicenseKey={handleActivateLicenseKey}
-        onOpenLegal={(tab) => {
-          setLegalOpenedFromAws(false);
-          setLegalTab(tab);
-          setLegalModalOpen(true);
-        }}
-        onClose={() => setPricingModalOpen(false)}
       />
 
       {/* 1-Click AWS CloudFormation Cross-Account IAM Role Modal */}
@@ -3435,15 +2684,7 @@ export default function App() {
         existingExternalId={
           cloudConnections.find((c) => c.accountProfile === studio.accountProfile)?.externalId
         }
-        isSignedIn={Boolean(firebaseUser?.emailVerified)}
         showTechDetails={showTechDetails}
-        legalAccepted={awsLegalAccepted}
-        onLegalAcceptedChange={setAwsLegalAccepted}
-        onOpenLegal={(tab, fromAws) => {
-          setLegalOpenedFromAws(Boolean(fromAws));
-          setLegalTab(tab);
-          setLegalModalOpen(true);
-        }}
         onSaveConnection={handleSaveAwsConnection}
         onOpenExportDrawer={() => {
           setSelectedBlockId(null);
@@ -3451,23 +2692,6 @@ export default function App() {
           setCliDrawerOpen(true);
         }}
         onClose={() => setAwsConnectOpen(false)}
-      />
-
-      {/* Privacy Policy & Terms of Service Page */}
-      <LegalModal
-        isOpen={legalModalOpen}
-        activeTab={legalTab}
-        onTabChange={setLegalTab}
-        showAcceptAction={legalOpenedFromAws}
-        onAcceptAndClose={() => {
-          setAwsLegalAccepted(true);
-          setLegalOpenedFromAws(false);
-          setLegalModalOpen(false);
-        }}
-        onClose={() => {
-          setLegalOpenedFromAws(false);
-          setLegalModalOpen(false);
-        }}
       />
 
       {/* Calm 3-Step Guided Block Launcher */}

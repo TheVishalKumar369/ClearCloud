@@ -6,7 +6,6 @@ import {
   ChevronUp,
   Copy,
   Download,
-  Lock,
   Terminal,
   X,
 } from 'lucide-react';
@@ -18,7 +17,7 @@ import {
   generateDockerIgnore,
   generateDockerfile,
 } from '../data/dockerGenerator';
-import { AwsRegion, CanvasBlock, CanvasWire, CliCommandEntry, PlanTier } from '../types/canvas';
+import { AwsRegion, CanvasBlock, CanvasWire, CliCommandEntry } from '../types/canvas';
 import { ExportFlowVisual } from './VisualDiagrams';
 
 interface CliDrawerProps {
@@ -27,9 +26,7 @@ interface CliDrawerProps {
   blocks: CanvasBlock[];
   wires: CanvasWire[];
   region: AwsRegion;
-  planTier: PlanTier;
   showTechDetails: boolean;
-  onOpenPricing: () => void;
   onClose: () => void;
 }
 
@@ -41,9 +38,7 @@ export function CliDrawer({
   blocks,
   wires,
   region,
-  planTier,
   showTechDetails,
-  onOpenPricing,
   onClose,
 }: CliDrawerProps) {
   const [tab, setTab] = useState<'docker' | 'cli' | 'terraform'>('docker');
@@ -99,8 +94,6 @@ export function CliDrawer({
   );
 
   if (!isOpen) return null;
-
-  const isProOrTeam = planTier === 'pro' || planTier === 'team';
 
   const triggerDownload = (filename: string, content: string, mime = 'text/plain;charset=utf-8') => {
     const blob = new Blob([content], { type: mime });
@@ -452,78 +445,34 @@ export function CliDrawer({
                   ? `Production Terraform HCL (${blocks.length} resources · ${wires.length} bindings)`
                   : `Reusable Cloud Blueprint (${blocks.length} parts · ${wires.length} connections)`}
               </p>
-              {isProOrTeam && (
-                <button
-                  type="button"
-                  onClick={() => handleCopy('tf-all', terraformCode)}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-orange-700 hover:text-orange-900 whitespace-nowrap shrink-0 dark:text-orange-400 dark:hover:text-orange-300"
-                >
-                  {copiedId === 'tf-all' ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-600" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  <span>{copiedId === 'tf-all' ? 'Copied' : 'Copy'}</span>
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => handleCopy('tf-all', terraformCode)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-orange-700 hover:text-orange-900 whitespace-nowrap shrink-0 dark:text-orange-400 dark:hover:text-orange-300"
+              >
+                {copiedId === 'tf-all' ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>{copiedId === 'tf-all' ? 'Copied' : 'Copy'}</span>
+              </button>
             </div>
 
-            {!isProOrTeam && (
-              <div className="rounded-xl border border-orange-300/80 bg-orange-50/80 p-4 dark:border-orange-500/40 dark:bg-[#1a1008]">
-                <div className="flex items-start gap-2.5">
-                  <Lock className="mt-0.5 h-4 w-4 shrink-0 text-orange-700 dark:text-orange-400" />
-                  <div className="space-y-2">
-                    <p className="text-xs font-semibold text-stone-900 dark:text-stone-100">
-                      {showTechDetails
-                        ? 'Terraform IaC export is part of Pro Automation'
-                        : 'Pro Blueprint export is part of Pro'}
-                    </p>
-                    <p className="text-xs leading-relaxed text-stone-600 dark:text-stone-300">
-                      Solo builders get the full App Box Pack and Cloud Script free forever. Upgrade
-                      to Pro to download reusable <code className="font-mono">main.tf</code>{' '}
-                      blueprints, staging &amp; live environments, and automatic quiet-part pause.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={onOpenPricing}
-                      className="glow-orange-cta inline-flex h-8 items-center rounded-lg bg-orange-600 px-3 text-xs font-semibold text-white hover:bg-orange-500 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
-                    >
-                      View Plans &amp; Upgrade
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <pre
-              className={`studio-scroll overflow-x-auto rounded-xl border border-[#2a231c] bg-[#14110e] p-4 font-mono text-[11px] leading-relaxed text-orange-100/90 dark:bg-[#090807] ${
-                !isProOrTeam ? 'max-h-72 select-none opacity-65' : ''
-              }`}
-            >
+            <pre className="studio-scroll overflow-x-auto rounded-xl border border-[#2a231c] bg-[#14110e] p-4 font-mono text-[11px] leading-relaxed text-orange-100/90 dark:bg-[#090807]">
               {terraformCode}
             </pre>
           </div>
 
           <div className="border-t border-[#e6decb] bg-[#fbf7ee]/80 p-4 dark:border-[#24201c] dark:bg-[#100e0c]/80">
-            {isProOrTeam ? (
-              <button
-                type="button"
-                onClick={() => triggerDownload('main.tf', terraformCode)}
-                className="glow-orange-cta flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 text-xs font-semibold text-white hover:bg-orange-500 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>Download main.tf</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onOpenPricing}
-                className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#dfd5c1] text-xs font-medium text-stone-800 hover:bg-[#f2ece0] dark:border-[#2e2720] dark:text-stone-200 dark:hover:bg-[#1a1613]"
-              >
-                <Lock className="h-3.5 w-3.5" />
-                <span>Unlock main.tf Download with Pro</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => triggerDownload('main.tf', terraformCode)}
+              className="glow-orange-cta flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-orange-600 text-xs font-semibold text-white hover:bg-orange-500 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Download main.tf</span>
+            </button>
           </div>
         </>
       )}

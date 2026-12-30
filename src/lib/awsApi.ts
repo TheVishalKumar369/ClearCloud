@@ -1,5 +1,4 @@
 import { AwsRegion } from '../types/canvas';
-import { auth } from './firebase';
 
 export interface ActiveAwsRoleContext {
   roleArn: string;
@@ -7,7 +6,7 @@ export interface ActiveAwsRoleContext {
   region: AwsRegion;
 }
 
-// Held strictly in JS memory per signed-in session; cleared on sign-out.
+// Held strictly in JS memory for the active local session.
 let activeAwsRoleContext: ActiveAwsRoleContext | null = null;
 
 export function setActiveAwsRoleContext(ctx: ActiveAwsRoleContext | null): void {
@@ -23,21 +22,11 @@ function getAwsRoleContextHeaders(): Record<string, string> {
   };
 }
 
-async function getFirebaseAuthHeaders(
-  includeContentType = true
-): Promise<Record<string, string> | null> {
-  const user = auth?.currentUser ?? null;
-  if (!user || !user.emailVerified) return null;
-  try {
-    const token = await user.getIdToken();
-    return {
-      ...(includeContentType ? { 'Content-Type': 'application/json' } : {}),
-      Authorization: `Bearer ${token}`,
-      ...getAwsRoleContextHeaders(),
-    };
-  } catch {
-    return null;
-  }
+async function getApiHeaders(includeContentType = true): Promise<Record<string, string>> {
+  return {
+    ...(includeContentType ? { 'Content-Type': 'application/json' } : {}),
+    ...getAwsRoleContextHeaders(),
+  };
 }
 
 export interface ServerAwsStatus {
@@ -83,7 +72,7 @@ export interface ServerS3Object {
 
 export async function fetchServerStatus(): Promise<ServerAwsStatus | null> {
   try {
-    const authHeaders = await getFirebaseAuthHeaders(false);
+    const authHeaders = await getApiHeaders(false);
     const res = await fetch('/api/status', {
       cache: 'no-store',
       headers: authHeaders ?? undefined,
@@ -96,7 +85,7 @@ export async function fetchServerStatus(): Promise<ServerAwsStatus | null> {
 }
 
 export async function updateServerRegion(region: AwsRegion): Promise<void> {
-  const headers = await getFirebaseAuthHeaders();
+  const headers = await getApiHeaders();
   if (!headers) return;
   try {
     await fetch('/api/region', {
@@ -111,7 +100,7 @@ export async function updateServerRegion(region: AwsRegion): Promise<void> {
 
 export async function fetchServerCosts(): Promise<ServerCostSummary | null> {
   try {
-    const authHeaders = await getFirebaseAuthHeaders(false);
+    const authHeaders = await getApiHeaders(false);
     const res = await fetch('/api/costs', {
       cache: 'no-store',
       headers: authHeaders ?? undefined,
@@ -124,7 +113,7 @@ export async function fetchServerCosts(): Promise<ServerCostSummary | null> {
 }
 
 export async function updateServerBudget(budgetCapUsd: number): Promise<void> {
-  const headers = await getFirebaseAuthHeaders();
+  const headers = await getApiHeaders();
   if (!headers) return;
   try {
     await fetch('/api/costs/budget', {
@@ -142,7 +131,7 @@ export async function fetchServerS3Buckets(): Promise<{
   mode: 'aws-live' | 'local-workspace';
 } | null> {
   try {
-    const authHeaders = await getFirebaseAuthHeaders(false);
+    const authHeaders = await getApiHeaders(false);
     const res = await fetch('/api/s3/buckets', {
       cache: 'no-store',
       headers: authHeaders ?? undefined,
@@ -162,7 +151,7 @@ export async function createServerS3Bucket(
   region: AwsRegion,
   corsEnabled = true
 ): Promise<boolean> {
-  const headers = await getFirebaseAuthHeaders();
+  const headers = await getApiHeaders();
   if (!headers) return false;
   try {
     const res = await fetch('/api/s3/buckets', {
@@ -185,7 +174,7 @@ export async function fetchServerS3Objects(
   bucketName: string
 ): Promise<ServerS3Object[] | null> {
   try {
-    const authHeaders = await getFirebaseAuthHeaders(false);
+    const authHeaders = await getApiHeaders(false);
     const res = await fetch(`/api/s3/buckets/${encodeURIComponent(bucketName)}/objects`, {
       cache: 'no-store',
       headers: authHeaders ?? undefined,
@@ -203,7 +192,7 @@ export async function uploadServerS3File(
   key: string,
   contentBase64: string
 ): Promise<boolean> {
-  const headers = await getFirebaseAuthHeaders();
+  const headers = await getApiHeaders();
   if (!headers) return false;
   try {
     const res = await fetch(`/api/s3/buckets/${encodeURIComponent(bucketName)}/upload`, {
@@ -221,7 +210,7 @@ export async function deleteServerS3Object(
   bucketName: string,
   key: string
 ): Promise<boolean> {
-  const headers = await getFirebaseAuthHeaders(false);
+  const headers = await getApiHeaders(false);
   if (!headers) return false;
   try {
     const res = await fetch(
@@ -238,7 +227,7 @@ export async function createServerPresignedUrl(
   bucketName: string,
   key: string
 ): Promise<string | null> {
-  const headers = await getFirebaseAuthHeaders();
+  const headers = await getApiHeaders();
   if (!headers) return null;
   try {
     const res = await fetch(`/api/s3/buckets/${encodeURIComponent(bucketName)}/presign`, {
@@ -265,233 +254,6 @@ export function readFileAsBase64(file: File): Promise<string> {
     reader.onerror = () => reject(new Error('Failed to read file'));
     reader.readAsDataURL(file);
   });
-}
-
-export interface ServerLicenseStatus {
-  planTier: 'free' | 'pro' | 'team';
-  edition: string;
-  licenseType: 'open-source-apache-2.0' | 'fair-code-community' | 'commercial-key';
-  source: 'none' | 'env' | 'runtime';
-  provider: 'none' | 'env' | 'license_key' | 'dodo';
-  licensee: string | null;
-  seats: number;
-  expiresAt: string | null;
-  keyPreview: string | null;
-  envConfigured: boolean;
-  features: {
-    autoSleep: boolean;
-    multiAccount: boolean;
-    terraformExport: boolean;
-    teamApprovals: boolean;
-  };
-}
-
-export async function fetchServerLicenseStatus(): Promise<ServerLicenseStatus | null> {
-  try {
-    const authHeaders = await getFirebaseAuthHeaders(false);
-    const res = await fetch('/api/license/status', {
-      cache: 'no-store',
-      headers: authHeaders ?? undefined,
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as ServerLicenseStatus;
-  } catch {
-    return null;
-  }
-}
-
-export async function activateServerLicenseKey(
-  licenseKey: string
-): Promise<{ ok: boolean; status?: ServerLicenseStatus; error?: string }> {
-  const headers = await getFirebaseAuthHeaders();
-  if (!headers) {
-    return { ok: false, error: 'Please sign in to your account before activating a license key.' };
-  }
-  try {
-    const res = await fetch('/api/license/activate', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ licenseKey }),
-    });
-    const data = (await res.json()) as { status?: ServerLicenseStatus; error?: string };
-    if (!res.ok) {
-      return { ok: false, error: data.error || 'License activation failed.', status: data.status };
-    }
-    return { ok: true, status: data.status };
-  } catch {
-    return { ok: false, error: 'Could not reach MyClearCloud license server.' };
-  }
-}
-
-export interface BillingStatus {
-  provider: 'dodo_payments';
-  checkoutAvailable: boolean;
-  availableProducts: {
-    proMonthly: boolean;
-    proYearly: boolean;
-    teamMonthly: boolean;
-    teamYearly: boolean;
-  };
-  license: ServerLicenseStatus;
-}
-
-export async function fetchBillingStatus(): Promise<BillingStatus | null> {
-  try {
-    const authHeaders = await getFirebaseAuthHeaders(false);
-    const res = await fetch('/api/billing/status', {
-      cache: 'no-store',
-      headers: authHeaders ?? undefined,
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as BillingStatus;
-  } catch {
-    return null;
-  }
-}
-
-export async function createBillingCheckout(payload: {
-  tier: 'pro' | 'team';
-  billingCycle: 'monthly' | 'yearly';
-  customerEmail?: string;
-  customerName?: string;
-}): Promise<{
-  ok: boolean;
-  checkoutUrl?: string;
-  sessionId?: string;
-  error?: string;
-  checkoutUnavailable?: boolean;
-}> {
-  const headers = await getFirebaseAuthHeaders();
-  if (!headers) {
-    return {
-      ok: false,
-      error: 'Please sign in to your account before purchasing a plan.',
-    };
-  }
-  try {
-    const res = await fetch('/api/billing/checkout', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
-    const data = (await res.json()) as {
-      checkoutUrl?: string;
-      sessionId?: string;
-      error?: string;
-      checkoutUnavailable?: boolean;
-    };
-    if (!res.ok || !data.checkoutUrl || !data.checkoutUrl.startsWith('https://')) {
-      return {
-        ok: false,
-        error: data.error || 'Could not start checkout session.',
-        checkoutUnavailable: data.checkoutUnavailable,
-      };
-    }
-    return {
-      ok: true,
-      checkoutUrl: data.checkoutUrl,
-      sessionId: data.sessionId,
-    };
-  } catch {
-    return { ok: false, error: 'Could not reach MyClearCloud billing server.' };
-  }
-}
-
-export async function verifyBillingCheckoutSession(payload: {
-  sessionId?: string;
-  paymentId?: string;
-  subscriptionId?: string;
-}): Promise<{
-  ok: boolean;
-  pending?: boolean;
-  tier?: 'pro' | 'team';
-  email?: string;
-  license?: ServerLicenseStatus;
-  error?: string;
-}> {
-  const headers = await getFirebaseAuthHeaders();
-  if (!headers) {
-    return {
-      ok: false,
-      error: 'Please sign in to verify your purchase.',
-    };
-  }
-  try {
-    const res = await fetch('/api/billing/verify-session', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
-    const data = (await res.json()) as {
-      verified?: boolean;
-      pending?: boolean;
-      tier?: 'pro' | 'team';
-      email?: string;
-      license?: ServerLicenseStatus;
-      error?: string;
-    };
-    if (!res.ok || !data.verified) {
-      return {
-        ok: false,
-        pending: Boolean(data.pending || res.status === 202),
-        license: data.license,
-        error: data.error || 'Could not verify payment session.',
-      };
-    }
-    return {
-      ok: true,
-      tier: data.tier,
-      email: data.email,
-      license: data.license,
-    };
-  } catch {
-    return { ok: false, error: 'Could not reach MyClearCloud billing server to verify payment.' };
-  }
-}
-
-export async function restoreBillingPurchase(): Promise<{
-  ok: boolean;
-  tier?: 'pro' | 'team';
-  email?: string;
-  license?: ServerLicenseStatus;
-  error?: string;
-}> {
-  const headers = await getFirebaseAuthHeaders();
-  if (!headers) {
-    return {
-      ok: false,
-      error: 'Please sign in to your account to restore your purchase.',
-    };
-  }
-  try {
-    const res = await fetch('/api/billing/restore', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({}),
-    });
-    const data = (await res.json()) as {
-      verified?: boolean;
-      tier?: 'pro' | 'team';
-      email?: string;
-      license?: ServerLicenseStatus;
-      error?: string;
-    };
-    if (!res.ok || !data.verified) {
-      return {
-        ok: false,
-        license: data.license,
-        error: data.error || 'No completed payment found for your account.',
-      };
-    }
-    return {
-      ok: true,
-      tier: data.tier,
-      email: data.email,
-      license: data.license,
-    };
-  } catch {
-    return { ok: false, error: 'Could not reach MyClearCloud billing server.' };
-  }
 }
 
 export type AwsAccessMode = 'read-only' | 'deploy';
@@ -526,26 +288,19 @@ export async function fetchCloudFormationTemplate(
 export async function verifyAwsRoleArn(
   roleArn: string,
   externalId: string,
-  region: AwsRegion,
-  acceptedLegalTerms = false
+  region: AwsRegion
 ): Promise<{
   verified: boolean;
   mode?: 'sts-live' | 'format-validated';
   accountId?: string;
   message: string;
 }> {
-  const headers = await getFirebaseAuthHeaders();
-  if (!headers) {
-    return {
-      verified: false,
-      message: 'Please sign in with Google before connecting an AWS account.',
-    };
-  }
+  const headers = await getApiHeaders();
   try {
     const res = await fetch('/api/aws/cloudformation/verify-role', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ roleArn, externalId, region, acceptedLegalTerms }),
+      body: JSON.stringify({ roleArn, externalId, region }),
     });
     const data = (await res.json()) as {
       verified?: boolean;
@@ -581,13 +336,7 @@ export async function inspectGitHubRepo(githubUrl: string): Promise<{
   description?: string;
   error?: string;
 }> {
-  const headers = await getFirebaseAuthHeaders();
-  if (!headers) {
-    return {
-      ok: false,
-      error: 'Sign in with Google to auto-detect GitHub links, or pick your app type below.',
-    };
-  }
+  const headers = await getApiHeaders();
   try {
     const res = await fetch('/api/containers/inspect-github', {
       method: 'POST',
@@ -637,15 +386,7 @@ export async function deployAppBoxToServer(payload: {
   ecrRepoUri?: string;
   message: string;
 }> {
-  const headers = await getFirebaseAuthHeaders();
-  if (!headers) {
-    return {
-      ok: false,
-      mode: 'local-workspace',
-      deployed: false,
-      message: 'Sign in with Google to launch live to AWS, or download your App Box Pack anytime.',
-    };
-  }
+  const headers = await getApiHeaders();
   try {
     const res = await fetch('/api/containers/deploy', {
       method: 'POST',
@@ -686,10 +427,7 @@ export async function toggleAppBoxPowerOnServer(payload: {
   serviceArn: string;
   region: AwsRegion;
 }): Promise<{ ok: boolean; message: string }> {
-  const headers = await getFirebaseAuthHeaders();
-  if (!headers) {
-    return { ok: false, message: 'Sign in with Google to control live AWS App Boxes.' };
-  }
+  const headers = await getApiHeaders();
   try {
     const res = await fetch('/api/containers/power', {
       method: 'POST',

@@ -48,7 +48,6 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { User } from 'firebase/auth';
 import {
   AwsTrustMiniDiagram,
   SimpleStepsFlowSvg,
@@ -77,7 +76,7 @@ import {
   ServerCostSummary,
   inspectGitHubRepo,
 } from '../lib/awsApi';
-import { CloudAwsConnectionRecord } from '../lib/firebase';
+import { CloudAwsConnectionRecord } from '../lib/localStorageStore';
 import {
   AccountProfile,
   AutoSleepPolicy,
@@ -91,7 +90,6 @@ import {
   RequestScenario,
   RequestTraceHop,
 } from '../types/canvas';
-import { LegalTab } from './LegalModal';
 import { SecurityConfirmRequest } from './SecurityConfirmModal';
 
 export type GuidedStepId = 'start' | 'build' | 'launch';
@@ -132,11 +130,6 @@ interface GuidedModeWorkspaceProps {
   onRegionChange: (region: AwsRegion) => void;
   onBudgetChange: (cap: number) => void;
   onAutoSleepPolicyChange: (policy: AutoSleepPolicy) => void;
-  firebaseUser: User | null;
-  authBusy: boolean;
-  cloudSyncState: 'idle' | 'syncing' | 'synced' | 'error';
-  onGoogleSignIn: () => void;
-  onSignOut: () => void;
   onSwitchAccountProfile: (profile: AccountProfile) => void;
   serverStatus: ServerAwsStatus | null;
   serverCosts: ServerCostSummary | null;
@@ -145,13 +138,11 @@ interface GuidedModeWorkspaceProps {
   onSyncAws: () => void;
   onOpenAwsConnect: () => void;
   onOpenCliDrawer: () => void;
-  onOpenPricingDrawer: () => void;
   onRequestSecurityConfirm: (request: SecurityConfirmRequest) => void;
   showTechDetails: boolean;
   onToggleTechDetails: () => void;
   onDeployAppBox: (blockId: string) => Promise<void>;
   deployingBlockId: string | null;
-  onOpenLegal: (tab: LegalTab) => void;
   rightOffsetClass: string;
 }
 
@@ -306,11 +297,6 @@ export function GuidedModeWorkspace({
   onRegionChange,
   onBudgetChange,
   onAutoSleepPolicyChange,
-  firebaseUser,
-  authBusy,
-  cloudSyncState,
-  onGoogleSignIn,
-  onSignOut,
   onSwitchAccountProfile,
   serverStatus,
   serverCosts,
@@ -319,13 +305,11 @@ export function GuidedModeWorkspace({
   onSyncAws,
   onOpenAwsConnect,
   onOpenCliDrawer,
-  onOpenPricingDrawer,
   onRequestSecurityConfirm,
   showTechDetails,
   onToggleTechDetails,
   onDeployAppBox,
   deployingBlockId,
-  onOpenLegal,
   rightOffsetClass,
 }: GuidedModeWorkspaceProps) {
   const [templateCategory, setTemplateCategory] = useState<'all' | TemplateCategory>('all');
@@ -438,7 +422,6 @@ export function GuidedModeWorkspace({
 
   const currentStepIndex = STEPS.findIndex((s) => s.id === activeStep);
   const currentStepMeta = STEPS[currentStepIndex] ?? STEPS[0];
-  const isProOrTeam = studio.planTier === 'pro' || studio.planTier === 'team';
   const overBudget = monthlySpend > studio.monthlyBudgetCap;
 
   const filteredTemplates = useMemo(() => {
@@ -724,11 +707,7 @@ export function GuidedModeWorkspace({
               </span>
             </div>
             <p className="text-[11px] text-stone-500 dark:text-stone-400">
-              {firebaseUser
-                ? cloudSyncState === 'syncing'
-                  ? 'Saving to cloud...'
-                  : 'Cloud backup active'
-                : 'Auto-saved locally'}
+              100% local · Auto-saved in browser
             </p>
             <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-stone-500 dark:text-stone-400">
               <a
@@ -739,22 +718,6 @@ export function GuidedModeWorkspace({
               >
                 Docs ↗
               </a>
-              <span>·</span>
-              <button
-                type="button"
-                onClick={() => onOpenLegal('privacy')}
-                className="underline-offset-2 hover:text-stone-900 hover:underline dark:hover:text-orange-300"
-              >
-                Privacy
-              </button>
-              <span>·</span>
-              <button
-                type="button"
-                onClick={() => onOpenLegal('terms')}
-                className="underline-offset-2 hover:text-stone-900 hover:underline dark:hover:text-orange-300"
-              >
-                Terms
-              </button>
             </div>
           </div>
         </aside>
@@ -2008,7 +1971,6 @@ export function GuidedModeWorkspace({
                   <div className="grid grid-cols-3 gap-2">
                     {ACCOUNT_PROFILES.map((acct) => {
                       const active = studio.accountProfile === acct.id;
-                      const locked = acct.requiresPro && !isProOrTeam;
                       return (
                         <button
                           key={acct.id}
@@ -2027,40 +1989,16 @@ export function GuidedModeWorkspace({
                                 ? 'Staging'
                                 : 'Live Prod'}
                           </span>
-                          {locked && <Lock className="h-3 w-3 shrink-0 text-stone-400" />}
                         </button>
                       );
                     })}
                   </div>
 
-                  {/* Cloud Backup Sign-In */}
+                  {/* Local Privacy Note */}
                   <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#ede5d6] pt-3.5 dark:border-[#201c18]">
                     <p className="text-xs text-stone-600 dark:text-stone-400">
-                      {firebaseUser
-                        ? `Signed in as ${firebaseUser.email || firebaseUser.displayName}`
-                        : 'Sign in with Google to save your setup across devices.'}
+                      100% Open Source &amp; local-first — your canvas and AWS Role ARNs save directly in your browser with zero third-party login required.
                     </p>
-                    {firebaseUser ? (
-                      <button
-                        type="button"
-                        disabled={authBusy}
-                        onClick={onSignOut}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#dfd5c0] px-3 text-xs font-medium text-stone-700 dark:border-[#2c251e] dark:text-stone-300"
-                      >
-                        <LogOut className="h-3.5 w-3.5" />
-                        <span>Sign Out</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={authBusy}
-                        onClick={onGoogleSignIn}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#dfd5c0] bg-[#f5efe3] px-3 text-xs font-semibold text-stone-900 hover:border-orange-500/60 dark:border-[#2c251e] dark:bg-[#161311] dark:text-stone-100"
-                      >
-                        <LogIn className="h-3.5 w-3.5 text-orange-600 dark:text-orange-400" />
-                        <span>{authBusy ? 'Signing in...' : 'Sign in with Google'}</span>
-                      </button>
-                    )}
                   </div>
                 </section>
 
@@ -2117,9 +2055,9 @@ export function GuidedModeWorkspace({
                           }
                           className="mt-1 h-9 w-full rounded-xl border border-[#dfd5c0] bg-[#f5efe3] px-2.5 text-xs text-stone-900 dark:border-[#2c251e] dark:bg-[#161311] dark:text-stone-100"
                         >
-                          <option value="off">Manual (Free)</option>
-                          <option value="7d">After 7 quiet days (Pro)</option>
-                          <option value="14d">After 14 quiet days (Pro)</option>
+                          <option value="off">Manual</option>
+                          <option value="7d">After 7 quiet days</option>
+                          <option value="14d">After 14 quiet days</option>
                         </select>
                       </div>
 
@@ -2141,13 +2079,6 @@ export function GuidedModeWorkspace({
                           <span>
                             {showTechDetails ? 'Docker, CLI & Terraform' : 'Download App Pack'}
                           </span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={onOpenPricingDrawer}
-                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-orange-500/40 px-3 text-xs font-medium text-orange-700 hover:bg-orange-50 dark:text-orange-400 dark:hover:bg-orange-500/10"
-                        >
-                          <span>Plans &amp; Pricing</span>
                         </button>
                         {serverCosts?.source === 'aws' ? (
                           <span className="ml-auto font-mono text-[11px] text-stone-500 tabular-nums">

@@ -12,9 +12,6 @@ import {
   isValidIamRoleArn,
   verifyAwsCrossAccountRole,
 } from './server/awsOnboarding.ts';
-import { DodoPaymentsService } from './server/dodoPayments.ts';
-import { verifyFirebaseIdToken } from './server/firebaseAuth.ts';
-import { LicenseManager } from './server/licenseManager.ts';
 import {
   buildGuestPracticeCostOverview,
   buildTemplateHtml,
@@ -39,8 +36,6 @@ const SHARE_LINK_SECRET = crypto.randomBytes(32);
 
 const storeManager = new WorkspaceStoreManager();
 const aws = new AwsBridge();
-const licenseManager = new LicenseManager();
-const dodoPayments = new DodoPaymentsService();
 
 function signLocalShareToken(uid: string, bucket: string, key: string, expiresAtMs: number): string {
   const payload = Buffer.from(JSON.stringify({ uid, bucket, key, exp: expiresAtMs })).toString('base64url');
@@ -97,24 +92,23 @@ async function startServer(): Promise<void> {
     return `${safeProto}://${safeHost}`;
   };
 
+  const LOCAL_OPEN_SOURCE_USER = {
+    uid: 'local-builder',
+    email: 'local@myclearcloud.dev',
+    name: 'Local Builder',
+  };
+
   const requireAuth = async (
-    req: express.Request,
-    res: express.Response
+    _req: express.Request,
+    _res: express.Response
   ): Promise<{ uid: string; email: string; name?: string } | null> => {
-    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!authResult.ok) {
-      res.status(authResult.status).json({ error: authResult.error });
-      return null;
-    }
-    return authResult.user;
+    return LOCAL_OPEN_SOURCE_USER;
   };
 
   const getVerifiedUser = async (
-    req: express.Request
+    _req: express.Request
   ): Promise<{ uid: string; email: string; name?: string } | null> => {
-    if (!req.headers.authorization) return null;
-    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
-    return authResult.ok ? authResult.user : null;
+    return LOCAL_OPEN_SOURCE_USER;
   };
 
   /**
@@ -165,41 +159,6 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  // Dodo Payments Standard Webhooks MUST receive raw unparsed JSON bytes before express.json()
-  app.post(
-    '/api/billing/dodo/webhook',
-    express.raw({ type: 'application/json', limit: '1mb' }),
-    (req, res) => {
-      const rawBody = Buffer.isBuffer(req.body) ? req.body.toString('utf-8') : '';
-      const webhookId = typeof req.headers['webhook-id'] === 'string' ? req.headers['webhook-id'] : '';
-      const webhookTimestamp =
-        typeof req.headers['webhook-timestamp'] === 'string' ? req.headers['webhook-timestamp'] : '';
-      const webhookSignature =
-        typeof req.headers['webhook-signature'] === 'string' ? req.headers['webhook-signature'] : '';
-
-      if (!rawBody || !webhookId || !webhookTimestamp || !webhookSignature) {
-        res.status(400).json({ error: 'Missing required Dodo Standard Webhooks headers or payload.' });
-        return;
-      }
-
-      const result = dodoPayments.handleWebhook(
-        rawBody,
-        {
-          'webhook-id': webhookId,
-          'webhook-timestamp': webhookTimestamp,
-          'webhook-signature': webhookSignature,
-        },
-        licenseManager
-      );
-
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
-        return;
-      }
-      res.status(200).json({ received: true, eventType: result.eventType, activated: result.activated });
-    }
-  );
-
   app.use(express.json({ limit: '8mb' }));
 
   // ---- Workspace & AWS Status ----
@@ -225,200 +184,6 @@ async function startServer(): Promise<void> {
     res.json({ region });
   });
 
-  // ---- Fair-Code Commercial License Verification (Strictly Per-Account) ----
-  app.get('/api/license/status', async (req, res) => {
-    const user = await getVerifiedUser(req);
-    res.json(licenseManager.getStatusForEmail(user?.email ?? null));
-  });
-
-  app.post('/api/license/activate', async (req, res) => {
-    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!authResult.ok) {
-      res.status(authResult.status).json({ error: authResult.error });
-      return;
-    }
-    const rawKey = typeof req.body?.licenseKey === 'string' ? req.body.licenseKey : '';
-    const result = licenseManager.activateKeyForEmail(rawKey, authResult.user.email);
-    if (!result.ok) {
-      res.status(400).json({ error: result.error, status: result.status });
-      return;
-    }
-    res.json({ status: result.status });
-  });
-
-  // ---- Dodo Payments Billing (Strictly Per-Account) ----
-  app.get('/api/billing/status', async (req, res) => {
-    const user = await getVerifiedUser(req);
-    const dodo = dodoPayments.getStatus();
-    const checkoutAvailable =
-      dodo.configured &&
-      (dodo.availableProducts.proMonthly ||
-        dodo.availableProducts.proYearly ||
-        dodo.availableProducts.teamMonthly ||
-        dodo.availableProducts.teamYearly);
-
-    res.json({
-      provider: 'dodo_payments',
-      checkoutAvailable,
-      availableProducts: dodo.availableProducts,
-      license: licenseManager.getStatusForEmail(user?.email ?? null),
-    });
-  });
-
-  app.post('/api/billing/checkout', async (req, res) => {
-    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!authResult.ok) {
-      res.status(authResult.status).json({ error: authResult.error });
-      return;
-    }
-
-    const tier = req.body?.tier === 'team' ? 'team' : 'pro';
-    const billingCycle = req.body?.billingCycle === 'monthly' ? 'monthly' : 'yearly';
-    const customerEmail = authResult.user.email;
-    const customerName =
-      authResult.user.name ||
-      (typeof req.body?.customerName === 'string'
-        ? req.body.customerName.trim().slice(0, 120)
-        : undefined);
-
-    const safeBaseUrl = resolvePublicBaseUrl(req);
-    const returnUrl = `${safeBaseUrl}/?billing=success&provider=dodo&tier=${tier}`;
-    const session = await dodoPayments.createCheckoutSession({
-      tier,
-      billingCycle,
-      customerEmail,
-      customerName,
-      returnUrl,
-    });
-    if (!session.ok) {
-      res.status(session.missingConfig ? 503 : 400).json({
-        error: session.error,
-        checkoutUnavailable: Boolean(session.missingConfig),
-      });
-      return;
-    }
-    res.json({
-      checkoutUrl: session.checkoutUrl,
-      sessionId: session.sessionId,
-    });
-  });
-
-  app.post('/api/billing/verify-session', async (req, res) => {
-    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!authResult.ok) {
-      res.status(authResult.status).json({ verified: false, error: authResult.error });
-      return;
-    }
-
-    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
-    const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId.trim() : '';
-    const subscriptionId =
-      typeof req.body?.subscriptionId === 'string' ? req.body.subscriptionId.trim() : '';
-
-    if (!sessionId && !paymentId && !subscriptionId) {
-      res.status(400).json({ error: 'Missing checkout session, payment, or subscription ID to verify.' });
-      return;
-    }
-
-    const verified = await dodoPayments.verifyCheckout(
-      { sessionId, paymentId, subscriptionId, expectedEmail: authResult.user.email },
-      licenseManager
-    );
-    if (!verified.ok) {
-      res.status(verified.pending ? 202 : 400).json({
-        verified: false,
-        pending: Boolean(verified.pending),
-        error: verified.error,
-        license: licenseManager.getStatusForEmail(authResult.user.email),
-      });
-      return;
-    }
-
-    res.json({
-      verified: true,
-      tier: verified.tier,
-      email: verified.email,
-      license: licenseManager.getStatusForEmail(authResult.user.email),
-    });
-  });
-
-  app.post('/api/billing/restore', async (req, res) => {
-    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!authResult.ok) {
-      res.status(authResult.status).json({ verified: false, error: authResult.error });
-      return;
-    }
-
-    const restored = await dodoPayments.restorePurchaseByEmail(authResult.user.email, licenseManager);
-    if (!restored.ok) {
-      res.status(404).json({
-        verified: false,
-        error: restored.error,
-        license: licenseManager.getStatusForEmail(authResult.user.email),
-      });
-      return;
-    }
-
-    res.json({
-      verified: true,
-      tier: restored.tier,
-      email: restored.email,
-      license: licenseManager.getStatusForEmail(authResult.user.email),
-    });
-  });
-
-  // Backwards-compatible Dodo status & checkout routes
-  app.get('/api/billing/dodo/status', (_req, res) => {
-    const dodo = dodoPayments.getStatus();
-    res.json({
-      provider: 'dodo_payments',
-      configured: dodo.configured,
-      availableProducts: dodo.availableProducts,
-    });
-  });
-
-  app.post('/api/billing/dodo/checkout', async (req, res) => {
-    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!authResult.ok) {
-      res.status(authResult.status).json({ error: authResult.error });
-      return;
-    }
-
-    const tier = req.body?.tier === 'team' ? 'team' : 'pro';
-    const billingCycle = req.body?.billingCycle === 'monthly' ? 'monthly' : 'yearly';
-    const customerEmail = authResult.user.email;
-    const customerName =
-      authResult.user.name ||
-      (typeof req.body?.customerName === 'string'
-        ? req.body.customerName.trim().slice(0, 120)
-        : undefined);
-
-    const safeBaseUrl = resolvePublicBaseUrl(req);
-    const returnUrl = `${safeBaseUrl}/?billing=success&provider=dodo&tier=${tier}`;
-
-    const session = await dodoPayments.createCheckoutSession({
-      tier,
-      billingCycle,
-      customerEmail,
-      customerName,
-      returnUrl,
-    });
-
-    if (!session.ok) {
-      res.status(session.missingConfig ? 503 : 400).json({
-        error: session.error,
-        missingConfig: Boolean(session.missingConfig),
-      });
-      return;
-    }
-
-    res.json({
-      checkoutUrl: session.checkoutUrl,
-      sessionId: session.sessionId,
-      environment: session.environment,
-    });
-  });
-
   // ---- 1-Click AWS CloudFormation Cross-Account IAM Role Onboarding ----
   app.get('/api/aws/cloudformation/template', (req, res) => {
     const region = isValidRegion(req.query.region) ? req.query.region : 'us-east-1';
@@ -432,15 +197,6 @@ async function startServer(): Promise<void> {
   app.post('/api/aws/cloudformation/verify-role', async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
-
-    const acceptedLegalTerms = req.body?.acceptedLegalTerms === true;
-    if (!acceptedLegalTerms) {
-      res.status(400).json({
-        error:
-          'You must read and accept the MyClearCloud Privacy Policy and Terms of Service before connecting an AWS account.',
-      });
-      return;
-    }
 
     const roleArn = typeof req.body?.roleArn === 'string' ? req.body.roleArn.trim() : '';
     const externalId = typeof req.body?.externalId === 'string' ? req.body.externalId.trim() : '';
@@ -472,13 +228,8 @@ async function startServer(): Promise<void> {
 
   // ---- Docker App Box (Live AWS Deploy & Safe Public GitHub Stack Detection) ----
   app.post('/api/containers/inspect-github', async (req, res) => {
-    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!authResult.ok) {
-      res.status(authResult.status).json({
-        error: 'Please sign in with Google to auto-detect a GitHub project.',
-      });
-      return;
-    }
+    const user = await requireAuth(req, res);
+    if (!user) return;
 
     const rawUrl = typeof req.body?.githubUrl === 'string' ? req.body.githubUrl.trim() : '';
     const withProto = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
@@ -588,11 +339,8 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/containers/deploy', async (req, res) => {
-    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!authResult.ok) {
-      res.status(authResult.status).json({ error: authResult.error });
-      return;
-    }
+    const user = await requireAuth(req, res);
+    if (!user) return;
 
     const rawName = typeof req.body?.name === 'string' ? req.body.name : '';
     const slug = normalizeSlug(rawName);
@@ -600,7 +348,7 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'App Box name must be 3–60 letters, numbers, or hyphens.' });
       return;
     }
-    const userStore = storeManager.getForUser(authResult.user.uid);
+    const userStore = storeManager.getForUser(user.uid);
     const region = isValidRegion(req.body?.region) ? req.body.region : userStore.getState().defaultRegion;
     const rawPort = Number(req.body?.port || 3000);
     const port =
@@ -625,7 +373,7 @@ async function startServer(): Promise<void> {
       }
     }
 
-    const awsCtx = resolveUserAwsContext(req, authResult.user, region);
+    const awsCtx = resolveUserAwsContext(req, user, region);
     const result = await aws.deployAppBoxToAws(
       {
         slug,
@@ -641,21 +389,18 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/containers/power', async (req, res) => {
-    const authResult = await verifyFirebaseIdToken(req.headers.authorization);
-    if (!authResult.ok) {
-      res.status(authResult.status).json({ error: authResult.error });
-      return;
-    }
+    const user = await requireAuth(req, res);
+    if (!user) return;
     const action = req.body?.action === 'pause' ? 'pause' : req.body?.action === 'resume' ? 'resume' : null;
     const serviceArn = typeof req.body?.serviceArn === 'string' ? req.body.serviceArn.trim() : '';
     const region = isValidRegion(req.body?.region)
       ? req.body.region
-      : storeManager.getForUser(authResult.user.uid).getState().defaultRegion;
+      : storeManager.getForUser(user.uid).getState().defaultRegion;
     if (!action || !serviceArn) {
       res.status(400).json({ error: 'Missing App Box power action or AWS service reference.' });
       return;
     }
-    const awsCtx = resolveUserAwsContext(req, authResult.user, region);
+    const awsCtx = resolveUserAwsContext(req, user, region);
     const result = await aws.toggleAppBoxPowerOnAws(action, serviceArn, region, awsCtx);
     if (!result.ok) {
       res.status(400).json(result);

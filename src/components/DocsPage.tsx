@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  ArrowUpRight,
   BookOpen,
   Box,
   CheckCircle2,
@@ -29,7 +28,6 @@ import {
   Zap,
 } from 'lucide-react';
 import { ClearCloudLogo } from './ClearCloudLogo';
-import { LegalModal, LegalTab } from './LegalModal';
 import { DocsChapterVisual } from './VisualDiagrams';
 
 export type DocsSectionId =
@@ -168,20 +166,20 @@ const DOCS_SECTIONS: DocsSection[] = [
         body: 'Plain English is turned on by default across the whole app so technical jargon stays out of your way. Flip "Tech Details" on anytime in the toolbar to view Dockerfiles, AWS IAM actions, HTTP codes, and exact AWS resource specs.',
       },
       {
-        heading: 'Automatic Saving & Cloud Backup',
-        body: 'Your workspace saves automatically in your browser. Sign in with Google to back up and sync your workspaces privately across devices.',
+        heading: 'Automatic Local Saving (Zero Login)',
+        body: 'Your workspace saves automatically in your browser with zero sign-in walls, no Firebase, and no third-party tracking.',
       },
     ],
     techSummary:
-      'Both Guided Mode and Visual Canvas share a single immutable React state tree with undo/redo history snapshots and optional Firestore synchronization.',
+      'Both Guided Mode and Visual Canvas share a single immutable React state tree with undo/redo history snapshots and 100% local browser persistence.',
     techPoints: [
       {
         heading: 'State & History Architecture',
         body: 'CanvasStudioState stores blocks, directed wires, region, accountProfile, monthlyBudgetCap, and autoSleepPolicy. Every structural mutation records a snapshot for Ctrl+Z / Ctrl+Shift+Z undo/redo.',
       },
       {
-        heading: 'Cloud Persistence & Isolation',
-        body: 'Signed-in verified users sync workspaces to Firestore at users/{uid}/workspaces/{accountProfile}, protected by owner-only Firestore security rules with strict schema validation and array bounds.',
+        heading: 'Local-First Storage (Zero External Database)',
+        body: 'Workspaces and optional AWS IAM Role metadata persist strictly in browser localStorage with zero Firebase, zero external database setup, and zero cloud lock-in.',
       },
       {
         heading: 'Dual-Terminology Preference',
@@ -225,7 +223,7 @@ const DOCS_SECTIONS: DocsSection[] = [
       },
       {
         heading: 'Live AWS Deployment Flow',
-        body: 'POST /api/containers/deploy (Firebase ID Token authenticated) ensures a private Amazon ECR repository exists and creates an AWS App Runner service with CPU/Memory mapped to Starter (512/1024), Growth (1024/2048), or Scale (2048/4096) and APP_PORT env injection.',
+        body: 'POST /api/containers/deploy (using your optional Cross-Account AWS IAM Role via STS AssumeRole) ensures a private Amazon ECR repository exists and creates an AWS App Runner service with CPU/Memory mapped to Starter (512/1024), Growth (1024/2048), or Scale (2048/4096) and APP_PORT env injection.',
       },
       {
         heading: 'Safe Public GitHub Inspection',
@@ -326,8 +324,8 @@ bash deploy-to-aws.sh`,
         body: 'When you want 1-click Docker launches and Auto-Pause, switch to Scoped Deploy. Even then, it has zero permission to delete S3 buckets, read database rows, create IAM admins, or alter AWS billing.',
       },
       {
-        heading: 'Explicit Legal Consent Before Connecting',
-        body: 'Before any AWS role is verified, you must explicitly read and accept the Privacy Policy and Terms of Service. Your consent is checked both in the app and on our server.',
+        heading: 'Local Browser Storage & Zero Lock-In',
+        body: 'Your IAM Role ARN and unique External ID are saved strictly inside your own browser—never in a third-party database—and verified directly against AWS STS.',
       },
       {
         heading: 'Revoke Access in 1 Click Anytime',
@@ -370,8 +368,8 @@ bash deploy-to-aws.sh`,
         body: 'Exports every action you took on the canvas as a clean bash script (myclearcloud-stack.sh) you can review line-by-line and run using your own AWS CLI.',
       },
       {
-        heading: 'Pro Blueprint (Terraform)',
-        body: 'Pro and Team workspaces export a full production Terraform (main.tf) blueprint covering S3 encryption, CloudFront, App Runner, Aurora, DynamoDB, Cognito, and Bedrock Guardrails.',
+        heading: 'Production Blueprint (Terraform — Free)',
+        body: 'Export a complete production Terraform (main.tf) blueprint covering S3 encryption, CloudFront, App Runner, Aurora, DynamoDB, Cognito, and Bedrock Guardrails—100% unlocked in the Open Source Edition.',
       },
     ],
     techSummary:
@@ -382,8 +380,8 @@ bash deploy-to-aws.sh`,
         body: 'Generated Dockerfiles, docker-compose.yml (including MinIO/Postgres/DynamoDB Local dev services), and Terraform HCL use standard upstream providers with zero MyClearCloud runtime agents.',
       },
       {
-        heading: 'Server-Verified Entitlement for Terraform',
-        body: 'Docker Pack and AWS CLI exports are free for all users; Terraform HCL export checks server-verified Pro/Team entitlement.',
+        heading: '100% Unlocked Open-Source Exports',
+        body: 'Docker Pack, AWS CLI scripts, and full Terraform HCL exports are all completely free under Apache License 2.0 with zero paywalls.',
       },
     ],
   },
@@ -422,19 +420,19 @@ bash deploy-to-aws.sh`,
         body: 'SecurityConfirmModal enforces explicit user acknowledgement (including typed confirmation strings: PUBLIC, DISABLE, EXPOSE, or resource slug) before mutating publicAccess, guardrailsEnabled, exposePublicUrl, or deleting stateful blocks.',
       },
       {
-        heading: 'Authenticated Server Endpoints',
-        body: 'Sensitive backend routes (/api/containers/*, /api/billing/dodo/checkout, /api/billing/dodo/verify, /api/billing/dodo/restore) verify Firebase ID tokens via Authorization: Bearer before execution.',
+        heading: 'Scoped Local Server Bridge',
+        body: 'Backend AWS routes (/api/aws/* and /api/containers/*) strictly validate IAM Role ARNs, External IDs, region allowlists, and container parameters before calling AWS STS AssumeRole.',
       },
     ],
   },
   {
     id: 'billing-budgets',
-    title: 'Budgets, Auto-Pause & Plans (Solo Free, Pro, Team)',
-    shortLabel: 'Budgets & Plans',
+    title: 'Budgets, Auto-Pause & 100% Free Open Source (Apache 2.0)',
+    shortLabel: 'Budgets & Open Source',
     icon: CreditCard,
-    tagline: 'Keep cloud costs predictable with budget caps, 1-click Pause ($0/mo), and transparent plans.',
+    tagline: 'Originally built as a paid SaaS—now 100% free, zero-config, and open source under Apache 2.0.',
     simpleSummary:
-      'MyClearCloud shows your estimated monthly cloud cost live as you build, lets you pause parts you are not using, and keeps core features free forever.',
+      'MyClearCloud shows your estimated monthly AWS cost live as you build, lets you pause idle parts to $0/mo, and unlocks every feature for free forever.',
     simplePoints: [
       {
         heading: 'Live Spend & Budget Cap',
@@ -442,23 +440,23 @@ bash deploy-to-aws.sh`,
       },
       {
         heading: '1-Click Pause ($0/mo) & Auto-Sleep',
-        body: 'Click the power button on any running App Box, Website, or Server to pause it to $0/mo until you wake it. Pro & Team add automatic sleep after 7 or 14 idle days.',
+        body: 'Click the power button on any running App Box, Website, or Server to pause it to $0/mo until you wake it, or enable automatic sleep after 7 or 14 idle days.',
       },
       {
-        heading: 'Plans: Solo Free, Pro & Team',
-        body: 'Solo Free ($0 forever) includes the Visual Map, Simple Steps, Docker Packs, and Practice stage. Pro (early launch: $3.99/mo yearly or $4.99/mo) unlocks Staging/Production stages, Auto-Sleep rules, and Terraform export. Team (early launch: $11.99/mo yearly or $14.99/mo for 5 seats) adds multi-seat approval workflows.',
+        heading: '100% Free & Open Source (Apache 2.0)',
+        body: 'Originally built as a paid SaaS app, MyClearCloud is now 100% free for the public. Practice, Staging, and Production stages, Auto-Sleep rules, Docker Packs, AWS CLI scripts, and full Terraform exports are all unlocked out of the box.',
       },
       {
-        heading: 'Secure Live Billing (Sign-In Required)',
-        body: 'To purchase Pro or Team, sign in with Google first so your subscription is tied safely to your account. Checkout runs on Dodo Payments—your card details never touch MyClearCloud.',
+        heading: 'Zero-Config Self-Hosting',
+        body: 'Clone the repository and run npm install && npm run dev (or docker build && docker run) with zero Firebase setup, zero database keys, and zero sign-in walls.',
       },
     ],
     techSummary:
-      'Server-authoritative entitlements backed by Dodo Payments Live Mode sessions, HMAC-signed offline license keys, and AWS pause APIs.',
+      'Open-source local-first control plane under Apache License 2.0 with zero external auth/database dependencies and direct AWS STS AssumeRole integration.',
     techPoints: [
       {
-        heading: 'Server-Verified Plan Entitlements',
-        body: 'Client localStorage never determines paid tier access; App hydrates entitlements from /api/license/status and verifies Dodo checkout sessions server-side via /api/billing/dodo/verify and /api/billing/dodo/restore.',
+        heading: 'Zero Paywalls or License Gates',
+        body: 'All environments (Practice, Staging, Production), Auto-Sleep rules, Docker Packs, AWS CLI scripts, and full Terraform HCL exports are built-in and unlocked with zero license servers or billing code.',
       },
       {
         heading: 'Live AWS Sleep Execution',
@@ -481,7 +479,7 @@ bash deploy-to-aws.sh`,
       },
       {
         heading: 'Why did AWS reject my Role ARN when connecting?',
-        body: 'Double-check that you uploaded the downloaded YAML file in AWS CloudFormation, waited for stack status CREATE_COMPLETE, copied the full ARN starting with arn:aws:iam::, and checked the Privacy Policy & Terms consent box.',
+        body: 'Double-check that you uploaded the downloaded YAML file in AWS CloudFormation, waited for stack status CREATE_COMPLETE, and copied the full ARN starting with arn:aws:iam::.',
       },
       {
         heading: 'Can I use a private GitHub repository with an App Box?',
@@ -543,8 +541,6 @@ export function DocsPage() {
   });
   const [query, setQuery] = useState('');
   const [peekTechInSimple, setPeekTechInSimple] = useState(false);
-  const [legalOpen, setLegalOpen] = useState(false);
-  const [legalTab, setLegalTab] = useState<LegalTab>('privacy');
 
   useEffect(() => {
     document.title = 'MyClearCloud Docs — Simple Guide & Technical Specs';
@@ -679,14 +675,6 @@ export function DocsPage() {
             >
               {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
-
-            <a
-              href="/"
-              className="glow-orange-cta inline-flex h-9 items-center gap-1.5 rounded-xl bg-orange-600 px-3.5 text-xs font-semibold text-white transition-all hover:bg-orange-500 whitespace-nowrap dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
-            >
-              <span>Open App</span>
-              <ArrowUpRight className="h-3.5 w-3.5" />
-            </a>
           </div>
         </div>
 
@@ -764,33 +752,8 @@ export function DocsPage() {
               </p>
             </div>
 
-            <div className="space-y-2 border-t border-[#e6decb] px-3 pt-4 text-xs text-stone-500 dark:border-[#221d18] dark:text-stone-400">
-              <p className="font-semibold text-stone-800 dark:text-stone-200">
-                Legal &amp; Trust
-              </p>
-              <div className="flex items-center gap-2 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLegalTab('privacy');
-                    setLegalOpen(true);
-                  }}
-                  className="underline-offset-2 hover:text-orange-700 hover:underline dark:hover:text-orange-300"
-                >
-                  Privacy Policy
-                </button>
-                <span>·</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLegalTab('terms');
-                    setLegalOpen(true);
-                  }}
-                  className="underline-offset-2 hover:text-orange-700 hover:underline dark:hover:text-orange-300"
-                >
-                  Terms of Service
-                </button>
-              </div>
+            <div className="border-t border-[#e6decb] px-3 pt-4 text-[11px] text-stone-500 dark:border-[#221d18] dark:text-stone-400">
+              Apache License 2.0 · Open Source
             </div>
           </div>
         </aside>
@@ -988,13 +951,7 @@ export function DocsPage() {
                           Next: {next.shortLabel} →
                         </button>
                       ) : (
-                        <a
-                          href="/"
-                          className="glow-orange-cta inline-flex h-9 items-center gap-1.5 rounded-xl bg-orange-600 px-4 text-xs font-semibold text-white hover:bg-orange-500 dark:bg-orange-500 dark:text-black dark:hover:bg-orange-400"
-                        >
-                          <span>Launch MyClearCloud</span>
-                          <ArrowUpRight className="h-3.5 w-3.5" />
-                        </a>
+                        <span />
                       )}
                     </>
                   );
@@ -1004,14 +961,6 @@ export function DocsPage() {
           )}
         </main>
       </div>
-
-      {/* Legal Modal for Privacy / Terms links inside standalone Docs */}
-      <LegalModal
-        isOpen={legalOpen}
-        activeTab={legalTab}
-        onTabChange={setLegalTab}
-        onClose={() => setLegalOpen(false)}
-      />
     </div>
   );
 }

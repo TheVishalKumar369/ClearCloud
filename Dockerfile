@@ -20,7 +20,7 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server ./server
 COPY --from=builder /app/server.ts ./server.ts
 COPY --from=builder /app/src/types.ts ./src/types.ts
-COPY --from=builder /app/LICENSE.md /app/firebase-applet-config.json* ./
+COPY --from=builder /app/LICENSE.md ./LICENSE.md
 
 RUN mkdir -p /app/data /app/.clouddock-data && chown -R node:node /app
 USER node

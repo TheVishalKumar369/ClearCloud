@@ -958,13 +958,13 @@ export function DocsChapterVisual({
     return (
       <div className="rounded-xl border border-[#e6decb] bg-[#fbf7ee] p-4 dark:border-[#24201c] dark:bg-[#12100e]">
         <p className="mb-2.5 text-xs font-semibold text-stone-900 dark:text-stone-100">
-          {isTech ? 'Live Spend Forecast, Pause ($0/mo) & Server-Verified Billing' : 'Stay in control of cloud spending at every step'}
+          {isTech ? 'Live Spend Forecast, Pause ($0/mo) & Open Source (Apache 2.0)' : 'Stay in control of cloud spending at every step'}
         </p>
-        <svg viewBox="0 0 540 82" className="w-full" role="img" aria-label="Budget cap presets, 1-click pause to $0, and secure verified billing">
+        <svg viewBox="0 0 540 82" className="w-full" role="img" aria-label="Budget cap presets, 1-click pause to $0, and 100% free open source">
           {[
             { x: 6, title: 'Live Budget Cap', sub: 'Pick $10–$150 limit; instant alerts', accent: false },
             { x: 186, title: '1-Click Pause ($0)', sub: 'Sleep idle boxes & wake anytime', accent: true },
-            { x: 366, title: 'Solo Free Forever', sub: 'Upgrade only for Pro / Team extras', accent: false },
+            { x: 366, title: '100% Free & Open', sub: 'Apache 2.0 · All features unlocked', accent: false },
           ].map((c) => (
             <g key={c.title}>
               <rect
